@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+data/
+secrets/
+*.pyc
+*.log
+*.sqlite*
+.work/
+backup/
+drivers/*.jar

@@ -1,0 +1,10 @@
+.venv
+.work
+.pytest_cache
+__pycache__
+data
+secrets
+.env
+tests
+drivers
+**/*.pyc

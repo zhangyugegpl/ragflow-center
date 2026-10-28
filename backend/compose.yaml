@@ -1,0 +1,74 @@
+name: ragflow-center
+x-app: &app
+  image: ragflow-center-backend:0.1.0
+  build: .
+  env_file: .env
+  environment:
+    OPS_DATABASE_URL: postgresql+psycopg://ops:${OPS_DB_PASSWORD:?Run scripts/configure.py first}@postgres:5432/ops
+    OPS_DATA_DIR: /data
+    OPS_CA_DIR: /certificates
+    OPS_MASTER_KEY_FILE: /run/secrets/master_key
+  secrets:
+    - master_key
+  volumes:
+    - files:/data
+    - ./certificates:/certificates:ro
+    - ./drivers:/drivers:ro
+  depends_on:
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+services:
+  frontend:
+    image: ragflow-center-frontend:0.1.0
+    build:
+      context: ..
+      dockerfile: deploy/frontend/Dockerfile
+    ports:
+      - 127.0.0.1:15173:80
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1/index.html]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+  postgres:
+    image: postgres:17-bookworm@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+    environment:
+      POSTGRES_USER: ops
+      POSTGRES_DB: ops
+      POSTGRES_PASSWORD: ${OPS_DB_PASSWORD:?Run scripts/configure.py first}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U ops -d ops]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  api:
+    <<: *app
+    ports:
+      - 127.0.0.1:18000:8000
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  worker:
+    <<: *app
+    command: [python, -m, app.worker]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+volumes:
+  database:
+  files:
+secrets:
+  master_key:
+    file: ./secrets/master.key

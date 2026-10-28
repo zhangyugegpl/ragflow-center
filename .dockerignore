@@ -1,0 +1,14 @@
+# Only frontend build inputs may enter the build context.
+*
+!package.json
+!package-lock.json
+!index.html
+!vite.config.js
+!src/
+!src/**
+!public/
+!public/**
+!deploy/
+!deploy/frontend/
+!deploy/frontend/Dockerfile
+!deploy/frontend/nginx.conf

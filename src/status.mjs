@@ -1,0 +1,1 @@
+export const statusNames = { RECEIVING: '接收中', AWAITING_CONFIRMATION: '待确认', QUEUED: '已排队', SCHEDULE: '已排队', RUNNING: '进行中', SUCCEEDED: '已完成', PARTIAL_FAILED: '部分失败', FAILED: '失败', NEEDS_REVIEW: '待核对', SKIPPED: '已跳过', PENDING: '待处理', UNKNOWN: '未知 / 待核对', RECEIVED: '已落盘', UNSTART: '未解析', CANCEL: '已取消', DONE: '解析成功', FAIL: '解析失败' }
