@@ -1,9 +1,20 @@
 from typing import Any, Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+
+from .settings import get_sql_max_length
+
+
+def sql_length(value):
+    maximum = get_sql_max_length()
+    if len(value) > maximum:
+        raise ValueError(f'SQL 长度不能超过 {maximum} 个字符')
+    return value
 
 Text = Annotated[str, Field(min_length=1, max_length=4096)]
+SQLText = Annotated[str, Field(min_length=1), AfterValidator(sql_length)]
 ConnectionType = Literal['ragflow', 'mysql', 'postgresql', 'gaussdb', 'model']
 Step = Literal['download', 'upload', 'map', 'metadata', 'parse_ready']
+StageRetryLimit = Annotated[int, Field(strict=True, ge=0, le=5)]
 
 
 class Input(BaseModel):
@@ -37,6 +48,7 @@ class WorkflowWrite(Input):
     folder: dict[str, Any] | None = None
     dataset_ids: list[Text] = Field(default_factory=list)
     schedule: dict[str, Any] | None = None
+    stage_retry_limit: StageRetryLimit = 2
 
 
 class WorkflowPatch(Input):
@@ -47,6 +59,7 @@ class WorkflowPatch(Input):
     folder: dict[str, Any] | None = None
     dataset_ids: list[Text] | None = None
     schedule: dict[str, Any] | None = None
+    stage_retry_limit: StageRetryLimit | None = None
 
 
 class WorkflowRun(Input):
@@ -72,7 +85,7 @@ class ImportResume(Input):
 
 class SQLPreview(Input):
     connection_id: Text
-    sql: Text
+    sql: SQLText
     parameters: dict[str, Any] = Field(default_factory=dict)
     mapping: dict[str, Any]
     purpose: Literal['download', 'metadata']
@@ -91,7 +104,7 @@ class MetadataInput(Input):
 
 class MetadataSQL(MetadataInput):
     connection_id: Text
-    sql: Text
+    sql: SQLText
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -119,6 +132,14 @@ class OperationRetry(Input):
     filters: OperationFilters = Field(default_factory=OperationFilters)
     force_metadata_overwrite: bool = False
     confirm_metadata_overwrite: bool = False
+    stage_retry_limit: StageRetryLimit | None = None
+
+    @field_validator('stage_retry_limit')
+    @classmethod
+    def retry_limit_not_null(cls, value):
+        if value is None:
+            raise ValueError('阶段重试次数不能为 null')
+        return value
 
     @field_validator('operation_ids')
     @classmethod
@@ -134,6 +155,7 @@ class ParsePolicyWrite(Input):
     interval_minutes: int = Field(gt=0, le=10080)
     running_threshold: int = Field(gt=0, le=10000)
     round_limit: int = Field(gt=0, le=1000)
+    parse_retry_limit: int = Field(default=2, ge=0, le=5)
 
 
 class DocumentTarget(Input):

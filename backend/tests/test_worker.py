@@ -97,7 +97,7 @@ def test_parse_load_selected_libraries_and_round_budget(store, monkeypatch):
         assert len(ops) == 60 and all(op.status == 'RUNNING' and op.accepted_at for op in ops)
 
 
-def test_parse_threshold_unknown_and_unready_are_excluded(store, monkeypatch):
+def test_parse_threshold_and_unready_flag_do_not_block_unstarted_document(store, monkeypatch):
     from app.executor import process_run
     settings, factory = store
     remote = Remote(docs={'a': [doc('candidate'), doc('mine')] +
@@ -115,10 +115,10 @@ def test_parse_threshold_unknown_and_unready_are_excluded(store, monkeypatch):
         db.add(run2)
         db.commit()
         process_run(db, run2, settings)
-        assert remote.submissions == [('a', ['candidate'])]
+        assert remote.submissions == [('a', ['candidate', 'mine'])]
 
 
-def test_parse_unknown_state_never_submits(store, monkeypatch):
+def test_parse_unknown_document_is_ignored_while_unstarted_document_is_submitted(store, monkeypatch):
     from app.executor import process_run
     settings, factory = store
     remote = Remote(docs={'a': [doc('ok'), doc('unknown', status='UNKNOWN')]})
@@ -128,8 +128,8 @@ def test_parse_unknown_state_never_submits(store, monkeypatch):
         db.add(run)
         db.commit()
         process_run(db, run, settings)
-        assert run.result['round_summary']['blocked_reason'] == 'UNKNOWN_REMOTE_STATE'
-        assert not remote.submissions
+        assert run.result['round_summary']['blocked_reason'] is None
+        assert remote.submissions == [('a', ['ok'])]
 
 
 def test_upload_intent_survives_timeout_and_does_not_replay(store, monkeypatch):
@@ -328,7 +328,7 @@ def test_read_only_upload_reconcile_records_remote_success_without_any_write(sto
         assert run.status == 'SUCCEEDED'
 
 
-def test_unknown_parse_submission_stops_later_batches(store, monkeypatch):
+def test_unknown_parse_submission_keeps_later_batch_progress_out_of_review(store, monkeypatch):
     from app.executor import process_run
     settings, factory = store
     remote = Remote(docs={'a': [doc(str(i)) for i in range(25)]})
@@ -341,8 +341,8 @@ def test_unknown_parse_submission_stops_later_batches(store, monkeypatch):
         run = Run(kind='PARSE_ROUND', instance_id='rf', config_snapshot={'dataset_ids': ['a']})
         db.add(run); db.commit()
         process_run(db, run, settings)
-        assert run.status == 'NEEDS_REVIEW' and len(remote.submissions) == 1
-        assert len(db.scalars(select(Operation).where(Operation.status == 'UNKNOWN')).all()) == 10
+        assert run.status == 'SUCCEEDED' and len(remote.submissions) == 3
+        assert len(db.scalars(select(Operation).where(Operation.status == 'UNKNOWN')).all()) == 25
 
 
 def test_safe_failed_download_resume_reuses_saved_source_page_and_completed_upload(store, monkeypatch):
@@ -536,7 +536,7 @@ def test_incremental_metadata_registration_revokes_ready_before_file_pipeline(st
         db.add(run); db.commit()
         process_run(db, run, settings)
         assert observed == {'ready': False, 'pending_metadata': 1}
-        assert not remote.submissions
+        assert remote.submissions == [('a', ['one'])]
         assert run.status == 'SUCCEEDED'
 
 
@@ -567,7 +567,7 @@ def test_cron_metadata_revokes_all_valid_targets_before_execute_window(store, mo
         db.add(run); db.commit()
         process_run(db, run, settings)
         assert observed == {'ready': False, 'phase': 'execute'}
-        assert not remote.submissions
+        assert remote.submissions == [('a', ['one'])]
         assert run.status == 'SUCCEEDED'
 
 
@@ -648,7 +648,8 @@ def test_partial_mapping_continues_confirmed_target_metadata_without_replaying_c
         parse_run = Run(kind='PARSE_ROUND', instance_id='rf', config_snapshot={'dataset_ids': ['a', 'b']})
         db.add(parse_run); db.commit()
         process_run(db, parse_run, settings)
-        assert parse_run.result['round_summary']['blocked_reason'] == 'UPSTREAM_PENDING' and not remote.submissions
+        assert parse_run.status == 'SUCCEEDED'
+        assert remote.submissions == [('a', ['one'])]
         run.status = 'QUEUED'; db.commit()
         process_run(db, run, settings)
         assert len(remote.conversions) == 1 and len(remote.writes) == 1

@@ -4,12 +4,13 @@ import logging
 import signal
 import threading
 import time
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
-from sqlalchemy import select, text, update
+from sqlalchemy import or_, select, text, update
 
-from .core import ACTIVE_RUNS, as_utc
+from .core import ACTIVE_RUNS, CURRENT_BUSINESS_OPERATIONS, as_utc
 from .db import advisory_lock, advisory_locks, engine_for, init_db, mark_notification_run, session_factory
 from .execution_pool import ExecutionPool
 from .executor import check_guard, client_for, observe_parse, process_run
@@ -22,7 +23,9 @@ log = logging.getLogger(__name__)
 
 
 def recover_interrupted(db):
-    for op in db.scalars(select(Operation).where(Operation.step != '_request', Operation.status == 'RUNNING')):
+    from .stage_retry import managed
+    from .run_control import settle
+    for op in db.scalars(select(Operation).where(CURRENT_BUSINESS_OPERATIONS, Operation.status == 'RUNNING')):
         if op.step == 'parse' and op.accepted_at:
             continue
         if op.sent_at is not None and op.step in {'upload', 'map', 'metadata', 'parse'}:
@@ -31,9 +34,15 @@ def recover_interrupted(db):
         else:
             op.status = 'PENDING'
     db.flush()
-    for run in db.scalars(select(Run).where(Run.status == 'RUNNING')):
-        unknown = db.scalar(select(Operation.id).where(Operation.run_id == run.id, Operation.step != '_request', Operation.status == 'UNKNOWN').limit(1))
-        run.status = 'NEEDS_REVIEW' if unknown and not automatic(run) else 'QUEUED'
+    for run in db.scalars(select(Run).where(Run.status.in_(['RUNNING', 'QUEUED']))):
+        if settle(db, run):
+            continue
+        if run.status != 'RUNNING':
+            continue
+        unknown = db.scalar(select(Operation.id).where(Operation.run_id == run.id,
+                            CURRENT_BUSINESS_OPERATIONS, Operation.step != 'parse',
+                            Operation.status == 'UNKNOWN').limit(1))
+        run.status = 'NEEDS_REVIEW' if unknown and not automatic(run) and not managed(run) else 'QUEUED'
     db.commit()
 
 
@@ -70,9 +79,20 @@ def schedule_due(db, current=None):
 
 
 def observe_active_parse(db, settings):
-    instance_ids = list(db.scalars(select(Run.instance_id).join(Operation, Operation.run_id == Run.id).where(
-        Operation.step == 'parse', Operation.status.in_(['RUNNING', 'UNKNOWN'])).distinct()))
-    for instance_id in instance_ids:
+    from .parsing import (gather_status_documents, parse_operation_pending,
+                          parse_retry_marker, retry_parse_operation)
+    retry_marked = Operation.input_data['parse_retry'].as_string().is_not(None)
+    active_parse = Operation.status.in_(['PENDING', 'RUNNING', 'UNKNOWN']) | (
+        (Operation.status == 'FAILED') & retry_marked)
+    candidates = list(db.scalars(select(Operation).join(
+        Run, Run.id == Operation.run_id).where(
+            CURRENT_BUSINESS_OPERATIONS, Operation.step == 'parse', active_parse)))
+    grouped = {}
+    for op in candidates:
+        if parse_operation_pending(op):
+            instance_id = db.get(Run, op.run_id).instance_id
+            grouped.setdefault(instance_id, []).append(op)
+    for instance_id, ops in grouped.items():
         check_guard(db)
         remote = None
         with advisory_lock(db.get_bind(), 'instance:' + instance_id) as (locked, _):
@@ -80,10 +100,19 @@ def observe_active_parse(db, settings):
                 continue
             try:
                 remote = client_for(db, instance_id, settings)
-                for op in db.scalars(select(Operation).join(Run, Run.id == Operation.run_id).where(
-                    Run.instance_id == instance_id, Operation.step == 'parse', Operation.status.in_(['RUNNING', 'UNKNOWN']))):
-                    observe_parse(db, op, remote.get_document(op.dataset_id, op.document_id))
-                    db.commit()
+                remote_states = {}
+                for dataset_id in {item.dataset_id for item in ops if item.dataset_id}:
+                    for status in ('RUNNING', 'SCHEDULE'):
+                        records, _ = gather_status_documents(remote, dataset_id, status)
+                        remote_states.update({item['document_id']: item for item in records})
+                for op in ops:
+                    item = remote_states.get(op.document_id)
+                    if item is None:
+                        item = remote.get_document(op.dataset_id, op.document_id)
+                    observe_parse(db, op, item)
+                    if parse_retry_marker(op) is not None and op.status in {'PENDING', 'FAILED'}:
+                        retry_parse_operation(db, db.get(Run, op.run_id), op, remote, item)
+                db.commit()
             except Exception:
                 db.rollback()
                 # Read failures retain occupancy and never enable another remote submission.
@@ -93,12 +122,35 @@ def observe_active_parse(db, settings):
                     remote.close()
 
 
+def _run_ready(run):
+    if run is None or run.status not in {'QUEUED', 'RUNNING'}:
+        return False
+    from sqlalchemy.orm import object_session
+    from .run_control import state
+    db = object_session(run)
+    if db is not None and state(db, run.id).get('state') in {'PAUSING', 'PAUSED', 'STOPPING', 'STOPPED'}:
+        return False
+    retry = (run.result or {}).get('stage_retry')
+    if retry is None:
+        return run.status == 'QUEUED'
+    if not isinstance(retry, dict):
+        return False
+    due_value = retry.get('next_attempt_at')
+    if due_value is None or due_value == '':
+        return run.status == 'QUEUED'
+    try:
+        due = datetime.fromisoformat(due_value)
+        return due.tzinfo is not None and due <= now()
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def execute_queued_run(settings, identifier, execution_pool=None, action_guard=None):
     factory = session_factory(settings)
     with factory() as db:
-        candidate = db.execute(select(Run.workflow_id).where(Run.id == identifier, Run.status == 'QUEUED')).first()
-    if candidate is None:
-        return False
+        candidate = db.get(Run, identifier)
+        if not _run_ready(candidate):
+            return False
     names = ['run:' + identifier]
     if candidate.workflow_id:
         names.append('workflow:' + candidate.workflow_id)
@@ -125,15 +177,19 @@ def execute_queued_run(settings, identifier, execution_pool=None, action_guard=N
             if execution_pool is not None:
                 db.info['execution_pool'] = execution_pool
             run = db.scalar(select(Run).where(Run.id == identifier).with_for_update())
-            if run is None or run.status != 'QUEUED' or not guarded():
+            if not _run_ready(run) or not guarded():
+                from .run_control import settle
+                if run is not None:
+                    settle(db, run)
                 return False
             if run.workflow_id and db.scalar(select(Run.id).where(
                     Run.workflow_id == run.workflow_id, Run.id != identifier, Run.status == 'RUNNING').limit(1)):
                 return False
-            claimed = db.execute(update(Run).where(Run.id == identifier, Run.status == 'QUEUED')
+            previous_status = run.status
+            claimed = db.execute(update(Run).where(Run.id == identifier, Run.status == previous_status)
                                  .values(status='RUNNING', started_at=run.started_at or now(), error=None))
             if claimed.rowcount:
-                mark_notification_run(db, identifier, previous_status='QUEUED')
+                mark_notification_run(db, identifier, previous_status=previous_status)
             db.commit()
             if not claimed.rowcount:
                 return False
@@ -169,8 +225,9 @@ class RunDispatcher:
         if available <= 0:
             return 0
         with session_factory(self.settings)() as db:
-            queued = db.execute(select(Run.id, Run.workflow_id).where(
-                Run.status == 'QUEUED', Run.kind != 'PARSE_ROUND').order_by(Run.created_at, Run.id)).all()
+            queued = [(run.id, run.workflow_id) for run in db.scalars(select(Run).where(
+                Run.status.in_(['QUEUED', 'RUNNING']), Run.kind != 'PARSE_ROUND').order_by(Run.created_at, Run.id))
+                if _run_ready(run)]
         busy_workflows = {identifier for identifier in self._workflows.values() if identifier}
         submitted = 0
         for identifier, workflow_id in queued:

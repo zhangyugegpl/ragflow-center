@@ -11,7 +11,7 @@ from app.schemas import Input
 Name = Annotated[str, Field(min_length=1, max_length=200)]
 Identifier = Annotated[str, Field(min_length=1, max_length=64)]
 Kind = Literal['WORKFLOW', 'IMPORT', 'METADATA', 'PARSE_ROUND', 'RECONCILE', 'ANALYSIS']
-RunStatus = Literal['RECEIVING', 'AWAITING_CONFIRMATION', 'QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'NEEDS_REVIEW', 'SKIPPED']
+RunStatus = Literal['RECEIVING', 'AWAITING_CONFIRMATION', 'QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'NEEDS_REVIEW', 'SKIPPED', 'STOPPED']
 DeliveryStatus = Literal['PENDING', 'SENDING', 'SUCCEEDED', 'FAILED', 'UNKNOWN', 'CANCELLED']
 VARIABLES = {'instance_name', 'run_name', 'run_id', 'status', 'event_name', 'cycle', 'succeeded', 'failed',
              'running', 'pending', 'unknown', 'started_at', 'finished_at', 'event_at', 'error', 'link'}
@@ -85,7 +85,7 @@ class TaskWrite(NamedInput):
     instance_ids: list[Identifier] = Field(min_length=1, max_length=100)
     workflow_ids: list[Identifier] = Field(default_factory=list, max_length=1000)
     kinds: list[Kind] = Field(min_length=1, max_length=6)
-    statuses: list[RunStatus] = Field(max_length=9)
+    statuses: list[RunStatus] = Field(max_length=10)
     child_anomalies: bool = False
     parse_mode: Literal['final', 'submission', 'both'] = 'final'
     template: MessageTemplate = Field(default_factory=MessageTemplate)

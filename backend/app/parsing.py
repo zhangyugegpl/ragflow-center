@@ -1,9 +1,10 @@
 """Persistent demand parsing; policies are templates, sessions own their library scope."""
-from datetime import timedelta
+from copy import deepcopy
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from .core import AppError, as_utc, public_value
+from .core import AppError, CURRENT_BUSINESS_OPERATIONS, as_utc, public_value
 from .db import advisory_lock, advisory_locks
 from .models import Connection, Operation, ParsePolicy, ParseSession, ParseWakeup, Run, now
 
@@ -12,10 +13,11 @@ UNCERTAIN = {'STATE_QUERY_INCOMPLETE', 'UNKNOWN_REMOTE_STATE', 'UNKNOWN_OPERATIO
 
 
 def policy_json(db, item, instance_id):
-    fields = ('instance_id', 'dataset_ids', 'enabled', 'interval_minutes', 'running_threshold', 'round_limit', 'last_run_id')
+    fields = ('instance_id', 'dataset_ids', 'enabled', 'interval_minutes', 'running_threshold',
+              'round_limit', 'parse_retry_limit', 'last_run_id')
     value = ({key: getattr(item, key) for key in fields} if item else {
         'instance_id': instance_id, 'dataset_ids': [], 'enabled': False, 'interval_minutes': 30,
-        'running_threshold': 20, 'round_limit': 60, 'last_run_id': None})
+        'running_threshold': 20, 'round_limit': 60, 'parse_retry_limit': 2, 'last_run_id': None})
     sessions = list(db.scalars(select(ParseSession).where(ParseSession.instance_id == instance_id)
                               .order_by(ParseSession.created_at.desc(), ParseSession.id)))
     value['sessions'] = [{key: getattr(session, key) for key in (
@@ -52,7 +54,8 @@ def wake_finished_run(db, run):
     datasets = list(dict.fromkeys(run.config_snapshot.get('dataset_ids', [])))
     if policy is None and datasets:
         policy = ParsePolicy(instance_id=run.instance_id, dataset_ids=datasets, enabled=True,
-                             interval_minutes=30, running_threshold=20, round_limit=60)
+                                 interval_minutes=30, running_threshold=20, round_limit=60,
+                                 parse_retry_limit=2)
         db.add(policy)
         db.flush()
     if policy is not None and policy.enabled and datasets:
@@ -90,7 +93,8 @@ def start_sessions(db, policy, dataset_ids, trigger='MANUAL'):
         if session is None:
             session = ParseSession(instance_id=policy.instance_id, dataset_id=dataset, generation=1,
                                   config_snapshot={key: getattr(policy, key) for key in (
-                                      'interval_minutes', 'running_threshold', 'round_limit')})
+                                      'interval_minutes', 'running_threshold', 'round_limit',
+                                      'parse_retry_limit')})
             db.add(session)
         else:
             session.generation += 1
@@ -125,11 +129,7 @@ def _uncertain(session, policy, current, code, error=None):
 
 def _settle(session, policy, stats, current):
     session.read_failures, session.error = 0, None
-    session.had_errors = session.had_errors or bool(stats.get('failed_count'))
-    if stats.get('unstarted_count', 0) and stats.get('unready_count', 0) >= stats['unstarted_count']:
-        session.status, session.next_due_at = 'BLOCKED', None
-        session.error = {'code': 'LOCAL_NOT_READY', 'message': '未开始文档尚未就绪，等待上游完成或手动重启'}
-        return
+    session.had_errors = bool(stats.get('failed_count'))
     if stats.get('unstarted_count', 0):
         session.status = 'ACTIVE'
     elif stats.get('load_count', 0):
@@ -161,9 +161,6 @@ def finish_round(db, run):
             continue
         if reason in UNCERTAIN or run.status == 'FAILED':
             _uncertain(session, policy, now(), reason or 'STATE_QUERY_INCOMPLETE', run.error)
-        elif reason == 'UPSTREAM_PENDING':
-            session.status, session.next_due_at = 'BLOCKED', None
-            session.error = {'code': reason, 'message': '上游写入尚未确认，等待上游就绪事件或手动重启'}
         elif reason == 'INSTANCE_BUSY':
             session.next_due_at = now() + timedelta(minutes=session.config_snapshot['interval_minutes'])
         else:
@@ -200,6 +197,195 @@ def stop_sessions(db, instance_id):
         pass
 
 
+def _document_status_page(remote, dataset_id, status, page=1, page_size=100):
+    documents = getattr(remote, 'documents', None)
+    if callable(documents):
+        return documents(dataset_id, page=page, page_size=page_size, parse_status=status)
+    rows = [item for item in remote.iter_documents(dataset_id)
+            if item.get('parse_status') == status]
+    start = (page - 1) * page_size
+    items = rows[start:start + page_size]
+    return {'items': items, 'total': len(rows), 'page': page, 'page_size': page_size,
+            'has_more': page * page_size < len(rows)}
+
+
+def gather_status_documents(remote, dataset_id, status):
+    items, page, total = [], 1, None
+    seen = set()
+    while True:
+        result = _document_status_page(remote, dataset_id, status, page)
+        if total is None:
+            total = result.get('total')
+        elif result.get('total') != total:
+            raise AppError('REMOTE_PAGINATION_CHANGED', '远端文档总数在解析状态查询中变化', 502)
+        for item in result.get('items', []):
+            identifier = item.get('document_id')
+            if identifier in seen:
+                raise AppError('REMOTE_PAGINATION_CHANGED', '远端解析状态分页出现重复文档', 502)
+            seen.add(identifier)
+            items.append(item)
+        if not result.get('has_more'):
+            return items, total if total is not None else len(items)
+        page += 1
+
+
+def status_document_total(remote, dataset_id, status):
+    result = _document_status_page(remote, dataset_id, status, 1, 1)
+    return result.get('total') if type(result.get('total')) is int else 0
+
+
+def bounded_unstarted_documents(remote, dataset_id, limit):
+    items, page, total = [], 1, None
+    while len(items) < limit:
+        result = _document_status_page(remote, dataset_id, 'UNSTART', page)
+        if total is None:
+            total = result.get('total')
+        elif result.get('total') != total:
+            raise AppError('REMOTE_PAGINATION_CHANGED', '远端文档总数在候选查询中变化', 502)
+        items.extend(result.get('items', []))
+        if not result.get('has_more'):
+            break
+        page += 1
+    return items[:limit], total if total is not None else len(items)
+
+
+def parse_retry_marker(op):
+    marker = op.input_data.get('parse_retry')
+    if not isinstance(marker, dict):
+        return None
+    limit = marker.get('limit')
+    used = marker.get('used')
+    root = marker.get('root_operation_id')
+    if type(limit) is not int or not 0 <= limit <= 5 or type(used) is not int or used < 0 or not root:
+        return None
+    return marker
+
+
+def initialize_parse_retry(run, op):
+    limit = run.config_snapshot.get('parse_retry_limit', 0)
+    if type(limit) is not int or not 0 <= limit <= 5:
+        limit = 0
+    marker = {'limit': limit, 'used': 0, 'root_operation_id': op.id}
+    op.input_data = {**(op.input_data or {}), 'parse_retry': deepcopy(marker)}
+    op.result = {**(op.result or {}), 'parse_retry': deepcopy(marker)}
+
+
+def parse_retry_recoverable(op):
+    if op.status != 'FAILED':
+        return False
+    error = op.error or {}
+    code, status = str(error.get('code') or ''), error.get('http_status')
+    if code in {'PARSE_CANCEL', 'CREDENTIAL_DECRYPTION_FAILED'} or code.startswith(('INVALID_', 'UNSAFE_')):
+        return False
+    if status in {400, 401, 403, 404, 405, 409, 422}:
+        return False
+    return (error.get('retryable') is True or status == 429
+            or type(status) is int and status >= 500
+            or code in {'RAGFLOW_TIMEOUT', 'RAGFLOW_RESPONSE_INVALID', 'RAGFLOW_HTTP_ERROR',
+                        'RAGFLOW_BUSINESS_ERROR', 'PARSE_FAIL', 'PARSE_NOT_ACCEPTED',
+                        'PARSE_ACCEPTANCE_UNKNOWN', 'INTERRUPTED_WRITE'})
+
+
+def parse_operation_pending(op):
+    if op.result.get('superseded_by'):
+        return False
+    if op.status in {'PENDING', 'RUNNING', 'UNKNOWN'}:
+        return True
+    marker = parse_retry_marker(op)
+    return (op.status == 'FAILED' and marker is not None
+            and marker['used'] < marker['limit'] and parse_retry_recoverable(op))
+
+
+def parse_retry_in_progress(db, run):
+    for op in db.scalars(select(Operation).where(Operation.run_id == run.id, Operation.step == 'parse')):
+        marker = parse_retry_marker(op)
+        if marker is not None and parse_operation_pending(op):
+            return True
+    return False
+
+
+def _retry_session_allowed(db, run, dataset_id):
+    generations = run.config_snapshot.get('parse_session_generations', {})
+    if not generations:
+        return True
+    return any((session := db.get(ParseSession, identifier, populate_existing=True)) is not None
+               and session.status in {'ACTIVE', 'DRAINING'}
+               and session.dataset_id == dataset_id for identifier in generations)
+
+
+def _retry_due(marker, op):
+    value = marker.get('next_attempt_at')
+    if value:
+        try:
+            return as_utc(datetime.fromisoformat(value)) <= now()
+        except (TypeError, ValueError):
+            return False
+    delay = (op.error or {}).get('retry_after')
+    if not delay:
+        return True
+    failure = op.result.get('failure_at')
+    try:
+        return as_utc(datetime.fromisoformat(failure)) + timedelta(seconds=delay) <= now()
+    except (TypeError, ValueError):
+        return False
+
+
+def retry_parse_operation(db, run, op, remote, remote_item=None):
+    """Retry one failed parse action in the same round after a read-before-write check."""
+    marker = parse_retry_marker(op)
+    if marker is None or marker['used'] >= marker['limit'] or not _retry_due(marker, op):
+        return False
+    if op.status != 'PENDING' and not parse_retry_recoverable(op):
+        return False
+    if not _retry_session_allowed(db, run, op.dataset_id):
+        return False
+    if remote_item is None:
+        remote_item = remote.get_document(op.dataset_id, op.document_id)
+    status = remote_item.get('parse_status') if remote_item else 'UNKNOWN'
+    from .executor import check_guard, failed, observe_parse, send_intent, succeeded
+    if status == 'DONE':
+        succeeded(op)
+        db.commit()
+        return True
+    if status in {'RUNNING', 'SCHEDULE'}:
+        observe_parse(db, op, remote_item)
+        db.commit()
+        return True
+    if status == 'CANCEL':
+        return False
+    if status not in {'UNSTART', 'FAIL'}:
+        return False
+    check_guard(db)
+    attempt = op
+    if op.status != 'PENDING':
+        next_marker = {**marker, 'used': marker['used'] + 1, 'next_attempt_at': None}
+        attempt = Operation(
+            run_id=op.run_id, file_id=op.file_id, document_ref_id=op.document_ref_id,
+            dataset_id=op.dataset_id, document_id=op.document_id, step='parse',
+            attempt=op.attempt + 1, status='PENDING',
+            input_data={**deepcopy(op.input_data), 'parse_retry': deepcopy(next_marker)},
+            result={'parse_retry': deepcopy(next_marker), 'submitted': False},
+        )
+        db.add(attempt)
+        db.flush()
+        op.result = {**op.result, 'superseded_by': attempt.id}
+        db.commit()
+    try:
+        send_intent(db, [attempt])
+        response = remote.submit_parse(attempt.dataset_id, [attempt.document_id])
+        accepted = response.get('accepted_ids') if isinstance(response, dict) else None
+        if accepted is not None and attempt.document_id not in accepted:
+            failed(attempt, AppError('PARSE_ACCEPTANCE_UNKNOWN', '解析重试缺少逐项受理结果'), True)
+        else:
+            attempt.status, attempt.accepted_at = 'RUNNING', now()
+            attempt.result = {**attempt.result, 'submitted': True, 'parse_status': 'UNSTART'}
+        db.commit()
+    except Exception as error:
+        failed(attempt, error, uncertain=attempt.sent_at is not None)
+        db.commit()
+    return True
+
+
 def submit_batch(db, run, dataset, batch, remote):
     from .executor import send_intent
     with advisory_locks(db.get_bind(), ['parse-send:' + run.instance_id], wait=True):
@@ -228,23 +414,28 @@ def poll_sessions(db, settings, current=None):
                 if session.dataset_id not in {item['id'] for item in remote.iter_datasets()}:
                     raise ValueError('知识库可见性未能完整确认')
                 states = {}
-                for item in remote.iter_documents(session.dataset_id):
-                    key = item['document_id']
-                    if key in states:
-                        raise ValueError('远端分页出现重复文档')
-                    states[key] = item
+                for status in ('RUNNING', 'SCHEDULE'):
+                    records, _ = gather_status_documents(remote, session.dataset_id, status)
+                    states.update({item['document_id']: item for item in records})
                 ops = list(db.scalars(select(Operation).join(Run, Run.id == Operation.run_id).where(
                     Run.instance_id == session.instance_id, Operation.dataset_id == session.dataset_id,
-                    Operation.step == 'parse', Operation.status.in_(['PENDING', 'RUNNING', 'UNKNOWN']))))
+                    CURRENT_BUSINESS_OPERATIONS, Operation.step == 'parse',
+                    Operation.status.in_(['PENDING', 'RUNNING', 'UNKNOWN']))))
                 for op in ops:
-                    observe_parse(db, op, states.get(op.document_id))
-                uncertain = any(item.get('parse_status') not in {'UNSTART', 'RUNNING', 'SCHEDULE', 'DONE', 'FAIL', 'CANCEL'}
-                                for item in states.values()) or any(op.document_id not in states or op.status == 'UNKNOWN' for op in ops)
+                    item = states.get(op.document_id)
+                    if item is None:
+                        item = remote.get_document(op.dataset_id, op.document_id)
+                    observe_parse(db, op, item)
+                uncertain = any(op.status == 'UNKNOWN' for op in ops)
                 occupying = {op.document_id for op in ops if op.status in {'PENDING', 'RUNNING'}}
-                stats = {'unstarted_count': sum(item.get('parse_status') == 'UNSTART' and key not in occupying
-                                                for key, item in states.items()),
-                    'load_count': len(occupying | {key for key, item in states.items() if item.get('parse_status') in {'RUNNING', 'SCHEDULE'}}),
-                    'failed_count': sum(item.get('parse_status') in {'FAIL', 'CANCEL'} for item in states.values())}
+                unstarted = status_document_total(remote, session.dataset_id, 'UNSTART')
+                stats = {
+                    'unstarted_count': max(0, unstarted - len(occupying)),
+                    'load_count': len({item['document_id'] for item in states.values()
+                                       if item.get('parse_status') in {'RUNNING', 'SCHEDULE'}} | occupying),
+                    'failed_count': status_document_total(remote, session.dataset_id, 'FAIL')
+                                    + status_document_total(remote, session.dataset_id, 'CANCEL'),
+                }
                 lock_instance(db, session.instance_id)
                 db.refresh(session)
                 policy = db.get(ParsePolicy, session.instance_id)

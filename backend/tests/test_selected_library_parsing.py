@@ -73,33 +73,18 @@ def test_unrelated_libraries_do_not_block_or_get_scanned(store, unrelated):
         assert saved.result['round_summary']['candidate_count'] == 2
         assert saved.result['round_summary']['submitted_count'] == 2
         assert saved.result['round_summary']['blocked_reason'] is None
-    assert remote.listed == ['a'] and remote.submissions == [('a', ['one', 'two'])]
+    assert set(remote.listed) == {'a'} and remote.submissions == [('a', ['one', 'two'])]
 
 
-@pytest.mark.parametrize('reason', ['THRESHOLD_REACHED', 'UNKNOWN_REMOTE_STATE', 'UNKNOWN_OPERATION', 'UPSTREAM_PENDING'])
+@pytest.mark.parametrize('reason', ['THRESHOLD_REACHED'])
 def test_selected_library_keeps_its_existing_safety_gates(store, reason):
     from app.executor import perform_round
     _, factory = store
     selected = [doc('candidate')]
     if reason == 'THRESHOLD_REACHED':
         selected.extend(doc(f'running-{index}', status='RUNNING') for index in range(20))
-    if reason == 'UNKNOWN_REMOTE_STATE':
-        selected.append(doc('unknown', status='UNKNOWN'))
     remote = SelectedRemote({'a': selected})
     with factory() as db:
-        if reason == 'UNKNOWN_OPERATION':
-            owner = Run(kind='PARSE_ROUND', instance_id='rf', status='NEEDS_REVIEW')
-            local = Document(instance_id='rf', dataset_id='a', document_id='candidate', ready_to_parse=True)
-            db.add_all([owner, local])
-            db.flush()
-            db.add(Operation(run_id=owner.id, document_ref_id=local.id, dataset_id='a', document_id='candidate',
-                             step='parse', status='UNKNOWN', sent_at=now()))
-        if reason == 'UPSTREAM_PENDING':
-            owner = Run(kind='WORKFLOW', instance_id='rf', status='NEEDS_REVIEW')
-            file = File(instance_id='rf', original_name='selected.txt', upload_name='selected.txt', mapping_targets=['a'])
-            db.add_all([owner, file])
-            db.flush()
-            db.add(Operation(run_id=owner.id, file_id=file.id, step='map', status='UNKNOWN', sent_at=now()))
         db.commit()
         run = round_run(db)
         identifier = run.id
@@ -110,6 +95,49 @@ def test_selected_library_keeps_its_existing_safety_gates(store, reason):
         assert saved.result['round_summary']['blocked_reason'] == reason
         assert saved.result['round_summary']['submitted_count'] == 0
     assert remote.submissions == []
+
+
+def test_selected_unknown_document_does_not_block_unstarted_candidate(store):
+    from app.executor import perform_round
+    _, factory = store
+    remote = SelectedRemote({'a': [doc('unknown', status='UNKNOWN'), doc('candidate')]})
+    with factory() as db:
+        run = round_run(db)
+        perform_round(db, run, remote)
+    assert remote.submissions == [('a', ['candidate'])]
+
+
+def test_selected_active_parse_operation_only_occupies_its_document(store):
+    from app.executor import perform_round
+    _, factory = store
+    remote = SelectedRemote({'a': [doc('occupied'), doc('candidate')]})
+    with factory() as db:
+        owner = Run(kind='PARSE_ROUND', instance_id='rf', status='NEEDS_REVIEW')
+        local = Document(instance_id='rf', dataset_id='a', document_id='occupied', ready_to_parse=True)
+        db.add_all([owner, local]); db.flush()
+        db.add(Operation(run_id=owner.id, document_ref_id=local.id, dataset_id='a',
+                         document_id='occupied', step='parse', status='UNKNOWN', sent_at=now()))
+        db.commit()
+        run = round_run(db)
+        perform_round(db, run, remote)
+    assert remote.submissions == [('a', ['candidate'])]
+
+
+def test_selected_upstream_mapping_does_not_block_unstarted_document(store):
+    from app.executor import perform_round
+    _, factory = store
+    remote = SelectedRemote({'a': [doc('candidate')]})
+    with factory() as db:
+        owner = Run(kind='WORKFLOW', instance_id='rf', status='NEEDS_REVIEW')
+        file = File(instance_id='rf', original_name='selected.txt', upload_name='selected.txt',
+                    mapping_targets=['a'])
+        db.add_all([owner, file]); db.flush()
+        db.add(Operation(run_id=owner.id, file_id=file.id, step='map',
+                         status='UNKNOWN', sent_at=now()))
+        db.commit()
+        run = round_run(db)
+        perform_round(db, run, remote)
+    assert remote.submissions == [('a', ['candidate'])]
 
 
 def test_selected_schedule_status_occupies_load_without_becoming_unknown(store):

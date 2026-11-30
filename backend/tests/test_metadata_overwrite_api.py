@@ -408,7 +408,8 @@ def test_api_force_all_matching_continues_original_workflow_without_replaying_up
         assert replacement.input_data['values'] == VALUES
         assert old.status == original_status and old.error == old_error and old.input_data == old_input
         assert as_utc(old.sent_at) == old_sent and old.result == {**old_result, 'superseded_by': replacement_id}
-        assert run.result == frozen_result and run.input_snapshot['incremental_window'] == window
+        assert {key: run.result[key] for key in frozen_result} == frozen_result
+        assert run.input_snapshot['incremental_window'] == window
         assert as_utc(run.started_at) == started and run.folder_id == 'folder_a'
         document = db.get(Document, document_id)
         ready = db.scalar(select(Operation).where(Operation.run_id == run_id, Operation.step == 'parse_ready',

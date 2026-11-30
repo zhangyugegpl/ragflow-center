@@ -1,3 +1,5 @@
+import pytest
+
 from app.notification_rendering import render_notification
 
 
@@ -56,3 +58,42 @@ def test_execution_context_variables_and_duration_are_display_values():
         run.started_at = None
         assert snapshot_run(db, run, 'status:QUEUED', event)['duration'] == '—'
     engine.dispose()
+
+
+@pytest.mark.parametrize('marker_field', ['title', 'body'])
+def test_mention_all_keeps_one_transport_marker_and_uses_plain_text(marker_field):
+    value = sample()
+    value.update(error='<@someone> **错误**', notification_id='notice_id')
+    template = {'title': '{{run_name}}', 'body': '通知原因：{{event_name}}', 'fields': ['error', 'link']}
+    template[marker_field] += '\n<@all>\n<@all>'
+    rendered = render_notification(value, template, 'https://ops.example')
+    assert rendered['content'].startswith('<@all>\n')
+    assert rendered['content'].count('<@all>') == 1
+    assert '<@all>' not in rendered['title']
+    assert 'run_id' in rendered['content'] and r'run\_id' not in rendered['content']
+    assert '运行状态：部分失败' in rendered['content']
+    assert '已完成118｜失败2' in rendered['content']
+    assert '通知编号：notice_id' in rendered['content']
+    assert '＜@someone＞ **错误**' in rendered['content']
+    assert '查看运行详情：https://ops.example/#runs?run_id=run_id&instance_id=instance_id' in rendered['content']
+    assert '[查看运行详情](' not in rendered['content']
+
+
+@pytest.mark.parametrize('body', ['<@all>\n' + '消息' * 600, '消息' * 600 + '\n<@all>'], ids=['marker_first', 'marker_last'])
+def test_mention_all_fits_text_limit_without_truncating_marker_identity_or_counts(body):
+    rendered = render_notification(sample(), {'title': '{{run_name}}', 'body': body, 'fields': []})
+    assert len(rendered['content'].encode('utf-8')) <= 2048
+    assert rendered['content'].startswith('<@all>\n')
+    assert rendered['content'].count('<@all>') == 1
+    assert '运行：同步任务 · run_id · 第1轮' in rendered['content']
+    assert '已完成118｜失败2' in rendered['content']
+    assert '已截短' in rendered['content'] and rendered['warnings']
+
+
+def test_dynamic_mention_text_does_not_switch_to_all_members_or_text_limit():
+    value = sample()
+    value['run_name'] = '<@all>'
+    rendered = render_notification(value, {'title': '{{run_name}}', 'body': '消息' * 600, 'fields': []})
+    assert '<@all>' not in rendered['content']
+    assert '＜@all＞' in rendered['content']
+    assert 2048 < len(rendered['content'].encode('utf-8')) <= 4096

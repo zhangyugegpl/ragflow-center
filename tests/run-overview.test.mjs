@@ -1,9 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { summarizeRun } from '../src/run-overview.mjs';
+import { statusNames } from '../src/status.mjs';
 
 const counts = { PENDING: 0, RUNNING: 0, SUCCEEDED: 12, FAILED: 0, UNKNOWN: 0 };
 const workflow = { kind: 'WORKFLOW', status: 'SUCCEEDED', current_step: 'parse_ready', config_snapshot: { steps: ['download', 'upload', 'map', 'metadata', 'parse_ready'] }, operation_counts: counts };
+
+test('run control states outrank failures and explain safe completion without relabeling them as failure', () => {
+  for (const [status, label] of [['PAUSING', '暂停中'], ['PAUSED', '已暂停'], ['STOPPING', '停止中'], ['STOPPED', '已停止'], ['DELETED', '已删除']]) {
+    const view = summarizeRun({ ...workflow, status, operation_counts: { FAILED: 2, UNKNOWN: 1 } });
+    assert.equal(statusNames[status], label);
+    assert.match(view.stage, new RegExp(label));
+    assert.doesNotMatch(view.stage, /失败|待核对/);
+    if (['PAUSING', 'STOPPING'].includes(status)) assert.match(view.message, /在途请求.*安全收尾/);
+    if (status === 'PAUSED') assert.match(view.message, /原运行.*成功项/);
+    if (status === 'DELETED') assert.match(view.message, /保留.*文件.*元数据.*审计/);
+  }
+});
+
+test('parse controls explain that accepted remote parsing continues', () => {
+  for (const status of ['PAUSING', 'PAUSED', 'STOPPING', 'STOPPED']) {
+    const view = summarizeRun({ kind: 'PARSE_ROUND', status, operation_counts: { RUNNING: 2 } });
+    assert.match(view.message, /远端已受理.*解析.*继续/);
+  }
+});
+
+test('stage retry progress uses extra rounds and separates confirming from manual decisions', () => {
+  const view = summarizeRun({ ...workflow, status: 'RUNNING', current_step: 'upload',
+    stage_retry: { stage: 'upload', round: 1, limit: 2, recovered: 8, failed: 1, confirming: 2, manual_review: 3 } });
+  assert.match(view.stage, /上传.*第1\/2轮/);
+  assert.match(view.message, /已恢复8/);
+  assert.match(view.message, /失败1/);
+  assert.match(view.message, /结果确认中2/);
+  assert.match(view.message, /需人工处理3/);
+  assert.doesNotMatch(JSON.stringify(view), /百分|%/);
+});
 
 test('ready workflow completion does not claim remote parsing has completed', () => {
   const view = summarizeRun(workflow);
@@ -39,6 +70,15 @@ test('parse failures discovered after run completion stay visible', () => {
   const view = summarizeRun({ kind: 'PARSE_ROUND', status: 'SUCCEEDED', operation_counts: { ...counts, FAILED: 3 } });
   assert.equal(view.stage, '部分解析操作失败');
   assert.equal(view.next.status, 'FAILED');
+});
+
+test('uncertain parse results are internally confirmed without a manual-review prompt', () => {
+  const view = summarizeRun({ kind: 'PARSE_ROUND', status: 'SUCCEEDED', operation_counts: { ...counts, UNKNOWN: 3 } });
+  assert.equal(view.stage, '解析结果确认中');
+  assert.match(view.message, /后台只读核实/);
+  assert.match(view.message, /不需要人工核对/);
+  assert.equal(view.next.target, 'parsing');
+  assert.doesNotMatch(JSON.stringify(view), /待核对操作|reconcile/);
 });
 
 test('unknown outcomes do not automatically authorize metadata overwrite', () => {

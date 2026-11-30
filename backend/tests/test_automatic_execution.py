@@ -4,17 +4,20 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Document, File, Operation, Run, now
+from app.integrations.downloads import stable_upload_name
 from test_metadata import MetadataRemote, preview_run
 from test_worker import Remote, bind_remote, doc, store
+
+STABLE_NAME = stable_upload_name('body.txt', 'body')
 
 
 def automatic_upload(db, settings, steps=None):
     settings.data_dir.joinpath('body.txt').write_bytes(b'body')
-    file = File(id='body', instance_id='rf', original_name='body.txt', upload_name='stable.txt',
+    file = File(id='body', instance_id='rf', original_name='body.txt', upload_name=STABLE_NAME,
                 local_path='body.txt', receive_status='RECEIVED', size_bytes=4)
     run = Run(kind='WORKFLOW', instance_id='rf', config_snapshot={'execution_mode': 'automatic',
         'steps': steps or ['upload'], 'source': {'type': 'local_files'},
-        'folder': {'mode': 'existing', 'folder_id': 'folder'}, 'dataset_ids': ['a']},
+        'folder': {'mode': 'existing', 'folder_id': 'folder', 'filename_unique': True}, 'dataset_ids': ['a']},
         input_snapshot={'file_ids': ['body']})
     db.add_all([file, run]); db.commit()
     return file, run
@@ -26,7 +29,7 @@ def test_automatic_upload_timeout_recovers_same_run_and_continues_mapping(store,
     remote = Remote(docs={'a': [doc('mapped')]})
     def lost_upload(folder, files):
         remote.uploads.extend(files)
-        remote.remote_files = [{'id': 'uploaded', 'name': 'stable.txt', 'size_bytes': 4,
+        remote.remote_files = [{'id': 'uploaded', 'name': STABLE_NAME, 'size_bytes': 4,
             'association_verified': True, 'associations': [{'dataset_id': 'a', 'document_id': 'mapped'}]}]
         raise TimeoutError('upload response lost')
     remote.upload = lost_upload
@@ -66,7 +69,7 @@ def test_automatic_unresolved_write_finishes_failure_after_bounded_readbacks(sto
 def test_automatic_mapping_partial_keeps_documents_without_reconverting(store, monkeypatch):
     from app.executor import process_run
     settings, factory = store
-    remote = Remote(docs={'a': [doc('mapped')]}, files=[{'id': 'uploaded', 'name': 'stable.txt',
+    remote = Remote(docs={'a': [doc('mapped')]}, files=[{'id': 'uploaded', 'name': STABLE_NAME,
         'size_bytes': 4, 'association_verified': True, 'associations': []}])
     def partial(file_id, datasets, folder_id, file_name=None):
         remote.conversions.append((file_id, datasets))
@@ -141,7 +144,7 @@ def test_automatic_metadata_previews_and_executes_without_confirmation(store, mo
         assert len(remote.writes) == 1
 
 
-def test_automatic_metadata_empty_read_is_failure_without_confirmation_gate(store, monkeypatch):
+def test_existing_metadata_unconfirmed_old_values_require_a_decision_after_read_budget(store, monkeypatch):
     from app.executor import process_run
     settings, factory = store
     remote = MetadataRemote(metadata={}, verified=False)
@@ -150,8 +153,10 @@ def test_automatic_metadata_empty_read_is_failure_without_confirmation_gate(stor
         run = preview_run(db, [{'id': 'one', 'value': 0}])
         run.config_snapshot = {**run.config_snapshot, 'execution_mode': 'automatic'}
         db.commit(); process_run(db, run, settings)
-        assert run.status == 'FAILED'
-        assert db.scalars(select(Operation)).one().error['code'] == 'METADATA_UNVERIFIED'
+        assert run.status == 'NEEDS_REVIEW'
+        op = db.scalars(select(Operation)).one()
+        assert op.error['code'] == 'OLD_METADATA_UNCONFIRMED'
+        assert op.result['requires_metadata_overwrite'] is True
         assert not remote.writes
 
 
@@ -202,7 +207,7 @@ def test_automatic_preflight_read_failure_is_unsent_and_retry_can_upload(store, 
 def test_retry_unknown_upload_reads_back_then_runs_downstream_without_resending(store, monkeypatch):
     from app.executor import process_run
     settings, factory = store
-    remote = Remote(docs={'a': [doc('mapped')]}, files=[{'id': 'uploaded', 'name': 'stable.txt',
+    remote = Remote(docs={'a': [doc('mapped')]}, files=[{'id': 'uploaded', 'name': STABLE_NAME,
         'size_bytes': 4, 'association_verified': True, 'associations': [{'dataset_id': 'a', 'document_id': 'mapped'}]}])
     remote.upload = lambda *_: pytest.fail('uncertain upload must only be read back')
     bind_remote(monkeypatch, remote)
@@ -228,7 +233,7 @@ def test_retry_metadata_preview_read_failure_revalidates_only_saved_failed_row(s
         run.config_snapshot = {**run.config_snapshot, 'execution_mode': 'automatic'}
         db.commit(); process_run(db, run, settings)
         op = db.scalars(select(Operation)).one()
-        assert op.status == 'FAILED'
+        assert op.status == 'UNKNOWN' and op.result['requires_metadata_overwrite'] is True
         remote.verified = True
         run.input_snapshot = {**run.input_snapshot, 'retry_operation_ids': [op.id], 'rows': [{'id': 'one', 'value': 99}]}
         run.status = 'QUEUED'; db.commit(); process_run(db, run, settings)
@@ -284,7 +289,7 @@ def test_automatic_upload_continues_later_batches_after_recovering_first_batch(s
 def test_automatic_existing_association_requires_verified_documents(store, monkeypatch):
     from app.executor import process_run
     settings, factory = store
-    remote = Remote(files=[{'id': 'uploaded', 'name': 'stable.txt', 'size_bytes': 4,
+    remote = Remote(files=[{'id': 'uploaded', 'name': STABLE_NAME, 'size_bytes': 4,
         'association_verified': True, 'associations': [{'dataset_id': 'a', 'document_id': 'missing'}]}])
     bind_remote(monkeypatch, remote)
     with factory() as db:
@@ -329,7 +334,7 @@ def test_retry_unsent_folder_creation_continues_its_waiting_files(store, monkeyp
 def test_new_run_cannot_replay_previous_unresolved_file_write(store, monkeypatch, step):
     from app.executor import process_run
     settings, factory = store
-    remote = Remote(files=[{'id': 'uploaded', 'name': 'stable.txt', 'size_bytes': 4,
+    remote = Remote(files=[{'id': 'uploaded', 'name': STABLE_NAME, 'size_bytes': 4,
         'association_verified': True, 'associations': []}])
     writes = []
     def lost(*args):
@@ -366,7 +371,7 @@ def test_new_run_reads_back_previous_upload_before_reusing_its_receipt(store, mo
         file, first = automatic_upload(db, settings)
         process_run(db, first, settings)
         old = db.scalars(select(Operation)).one()
-        remote.remote_files = [{'id': 'late-upload', 'name': 'stable.txt', 'size_bytes': 4,
+        remote.remote_files = [{'id': 'late-upload', 'name': STABLE_NAME, 'size_bytes': 4,
             'association_verified': True, 'associations': []}]
         remote.upload = lambda *_: pytest.fail('late upload receipt must be reused')
         second = Run(kind='WORKFLOW', instance_id='rf', config_snapshot=deepcopy(first.config_snapshot),
@@ -438,8 +443,9 @@ def test_retry_duplicate_follows_recovered_owner_without_its_own_write_readback(
         ops = list(db.scalars(select(Operation).where(Operation.run_id == run.id)))
         owner = next(op for op in ops if not op.result.get('duplicate_of'))
         duplicate = next(op for op in ops if op.result.get('duplicate_of'))
-        assert owner.status == duplicate.status == 'UNKNOWN'
-        assert owner.result['requires_metadata_overwrite'] is True and run.status == 'NEEDS_REVIEW'
+        assert owner.status == duplicate.status == 'FAILED'
+        assert owner.result['write_uncertain'] is True
+        assert not owner.result.get('requires_metadata_overwrite') and run.status == 'FAILED'
         remote.metadata['one'] = {'kept': 'old', 'number': 0}
         run.input_snapshot = {**run.input_snapshot, 'retry_operation_ids': [duplicate.id, owner.id]}
         run.status = 'QUEUED'; db.commit(); process_run(db, run, settings)

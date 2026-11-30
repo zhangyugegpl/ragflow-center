@@ -30,6 +30,74 @@ def get_delivery(settings, identifier):
         return db.get(NotificationDelivery, identifier)
 
 
+def test_business_mention_all_freezes_and_retries_one_text_request_with_counts(queue, monkeypatch):
+    import json
+    import httpx
+    from cryptography.fernet import Fernet
+    from app.core import encrypt_secrets
+    from app.integrations.notifications import webhook_identity
+    from app.models import Connection, NotificationTask, Operation, Run
+    from app.notifications import record_notifications
+
+    settings, old_id, channel_id = queue
+    settings.master_key = Fernet.generate_key().decode()
+    webhook = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=isolated-mention-test'
+    with session_factory(settings)() as db:
+        db.get(NotificationDelivery, old_id).status = 'CANCELLED'
+        channel = db.get(NotificationChannel, channel_id)
+        channel.secrets_encrypted = encrypt_secrets({'webhook_url': webhook}, settings)
+        channel.endpoint_fingerprint = webhook_identity(webhook)
+        channel.config = {'verify_tls': True, 'timeout_seconds': 10}
+        db.add(Connection(id='rf', name='隔离实例', type='ragflow'))
+        run = Run(id='run_e2e', instance_id='rf', kind='WORKFLOW', status='PARTIAL_FAILED',
+                  config_snapshot={'name': '批量同步'}, started_at=now(), finished_at=now())
+        task = NotificationTask(name='隔离全员提醒', enabled=True, channel_ids=[channel_id],
+            enabled_since=now() - timedelta(seconds=1), config={'instance_ids': ['rf'], 'kinds': ['WORKFLOW'],
+                'statuses': ['PARTIAL_FAILED'], 'template': {'title': '{{run_name}}',
+                    'body': '详情' * 350 + '\n<@all>', 'fields': []}})
+        db.add_all([run, task]); db.flush()
+        db.add_all([Operation(run_id=run.id, step='upload', status='SUCCEEDED'),
+                    Operation(run_id=run.id, step='upload', status='SUCCEEDED'),
+                    Operation(run_id=run.id, step='upload', status='FAILED')])
+        db.flush()
+        record_notifications(db, {run.id: {'status_changed': True}}, settings)
+        row = db.scalar(select(NotificationDelivery).where(NotificationDelivery.run_id == run.id))
+        identifier, frozen = row.id, row.content
+        assert frozen.startswith('<@all>\n') and len(frozen.encode('utf-8')) <= 2048
+        task.config = {**task.config, 'template': {'body': '新模板不改变已排队的消息'}}
+        db.commit()
+
+    requests = []
+    original = httpx.Client
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={'errcode': 0, 'errmsg': 'ok'})
+    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)))
+    assert dispatch_once(settings)
+    assert len(requests) == 1
+    message = requests[0]
+    assert set(message) == {'msgtype', 'text'} and message['msgtype'] == 'text'
+    assert message['text']['mentioned_list'] == ['@all']
+    assert message['text']['content'] == frozen.replace('<@all>', '').strip()
+    assert 'run_e2e' in message['text']['content'] and identifier in message['text']['content']
+    assert '运行状态：部分失败' in message['text']['content'] and '已完成2｜失败1' in message['text']['content']
+    assert '新模板' not in message['text']['content']
+    with session_factory(settings)() as db:
+        row = db.get(NotificationDelivery, identifier)
+        assert row.status == 'SUCCEEDED' and row.attempt_count == 1 and row.content == frozen
+        assert len(db.get(NotificationChannel, channel_id).rate_timestamps) == 1
+        assert retry_deliveries(db, [row])['updated_count'] == 1
+        db.commit()
+    assert dispatch_once(settings)
+    assert requests == [message, message]
+    with session_factory(settings)() as db:
+        row = db.get(NotificationDelivery, identifier)
+        assert row.status == 'SUCCEEDED' and len(row.attempt_log) == 2 and row.retry_count == 1
+        assert len(db.get(NotificationChannel, channel_id).rate_timestamps) == 2
+        assert len(list(db.scalars(select(Run)))) == 1
+        assert len(list(db.scalars(select(NotificationDelivery)))) == 2
+
+
 def test_sender_retries_at_most_three_and_keeps_audit(queue):
     settings, identifier, _ = queue
     calls = []

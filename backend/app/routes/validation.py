@@ -170,9 +170,12 @@ def workflow_structure(config):
         folder = config.get('folder')
         if not isinstance(folder, dict):
             invalid('上传步骤需要文件夹', 'INVALID_STEP_INPUT')
-        if folder.get('mode') == 'existing' and set(folder) == {'mode', 'folder_id'}:
+        if 'filename_unique' in folder and type(folder['filename_unique']) is not bool:
+            invalid('文件名唯一标识必须为布尔值')
+        fields = set(folder) - {'filename_unique'}
+        if folder.get('mode') == 'existing' and fields == {'mode', 'folder_id'}:
             nonempty(folder['folder_id'], 'folder_id')
-        elif folder.get('mode') == 'create' and set(folder) == {'mode', 'name'}:
+        elif folder.get('mode') == 'create' and fields == {'mode', 'name'}:
             nonempty(folder['name'], 'folder.name')
         else:
             invalid('文件夹配置非法')

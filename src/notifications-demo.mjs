@@ -1,5 +1,11 @@
 import { paginate } from './domain.mjs';
 
+function truncateBytes(text, budget) {
+  const encoder = new TextEncoder(), raw = encoder.encode(text), suffix = '…（已截短）';
+  if (raw.length <= budget) return text;
+  return new TextDecoder().decode(raw.slice(0, Math.max(0, budget - encoder.encode(suffix).length)), { stream: true }) + suffix;
+}
+
 // 演示通知只保存在内存中，读取排队记录时模拟送达；从不调用网络。
 export function createNotificationDemo({ data, runs, operations, id, now, fail, required }) {
   const channels = [], tasks = [], deliveries = [], eventKeys = new Set();
@@ -31,14 +37,24 @@ export function createNotificationDemo({ data, runs, operations, id, now, fail, 
   }
   function render(config, run = null) {
     const snap=snapshot(run), warnings=[], template=config.template || {title:'{{instance_name}}｜{{run_name}}',body:'通知原因：{{event_name}}',fields:['error','time','link']};
+    const mentionAll=['title','body'].some(key => String(template[key] || '').includes('<@all>'));
+    const display=value => String(value ?? '').replaceAll('<','＜').replaceAll('>','＞');
     const values={...snap,status:states[snap.status] || snap.status,succeeded:snap.counts.SUCCEEDED,failed:snap.counts.FAILED,running:snap.counts.RUNNING,pending:snap.counts.PENDING,unknown:snap.counts.UNKNOWN,link:config.base_url ? `${config.base_url.replace(/\/$/,'')}/#runs?${new URLSearchParams({run_id:snap.run_id,instance_id:snap.instance_id})}` : ''};
-    const expand=text => String(text || '').replace(/\{\{\s*(\w+)\s*\}\}/g,(_,key) => { required(Object.hasOwn(values,key),`不支持的模板变量：${key}`); return values[key]; });
-    const title=expand(template.title), body=expand(template.body), extra=[];
-    if (template.fields?.includes('error') && snap.error) extra.push(`错误摘要：${snap.error}`);
+    const expand=text => (mentionAll ? String(text || '').replaceAll('<@all>','').trim() : String(text || '')).replace(/\{\{\s*(\w+)\s*\}\}/g,(_,key) => { required(Object.hasOwn(values,key),`不支持的模板变量：${key}`); return display(values[key]); });
+    const title=mentionAll ? truncateBytes(expand(template.title),500) : expand(template.title), body=expand(template.body), extra=[];
+    if (template.fields?.includes('error') && snap.error) extra.push(`错误摘要：${display(snap.error)}`);
     if (template.fields?.includes('time')) extra.push(`开始时间：${snap.started_at || '—'}\n结束时间：${snap.finished_at || '—'}\n耗时：${snap.duration}`);
-    if (template.fields?.includes('link') && values.link) extra.push(`[查看运行详情](${values.link})`);
-    const content=`【${title}】\n${body}\n运行：${snap.run_name} · ${snap.run_id} · 第${snap.cycle}轮\n真实运行状态：${values.status}\n子任务（操作项）：已完成${values.succeeded}｜失败${values.failed}｜进行中${values.running}｜待处理${values.pending}｜待核对${values.unknown}\n${extra.join('\n')}`;
-    required(new TextEncoder().encode(content).length<=4096,'消息超过4096 UTF-8字节，请缩短模板');
+    if (template.fields?.includes('link') && values.link) extra.push(mentionAll ? `查看运行详情：${values.link}` : `[查看运行详情](${values.link})`);
+    const identity=`运行：${display(snap.run_name)} · ${display(snap.run_id)} · 第${snap.cycle}轮\n真实运行状态：${values.status}\n子任务（操作项）：已完成${values.succeeded}｜失败${values.failed}｜进行中${values.running}｜待处理${values.pending}｜待核对${values.unknown}`;
+    let content=`【${title}】\n${body}\n${identity}\n${extra.join('\n')}`;
+    if (mentionAll) {
+      const core=`<@all>\n【${title}】\n${identity}`, optional=[body,...extra].join('\n'), encoder=new TextEncoder();
+      content=core + (optional ? '\n'+optional : '');
+      if (encoder.encode(content).length>2048) {
+        content=core+'\n'+truncateBytes(optional,2048-encoder.encode(core).length-1);
+        warnings.push('可选消息内容过长，已截短');
+      }
+    } else required(new TextEncoder().encode(content).length<=4096,'消息超过4096 UTF-8字节，请缩短模板');
     return {content,title,sample:!run,warnings,snapshot:snap};
   }
   function createDelivery(channel, task, run, rendered, event='TEST') {
@@ -73,7 +89,10 @@ export function createNotificationDemo({ data, runs, operations, id, now, fail, 
       if(!value && method==='POST') {
         required(body.name?.trim(),'请填写渠道名称'); required(body.type==='wecom','首期仅支持企业微信'); required(body.secrets?.webhook_url,'请填写Webhook');
         let url; try{url=new URL(body.secrets.webhook_url);}catch{fail('INVALID_INPUT','Webhook地址无效');}
-        required(url.protocol==='https:' && url.hostname==='qyapi.weixin.qq.com' && url.pathname==='/cgi-bin/webhook/send' && url.searchParams.get('key'),'请填写企业微信消息推送Webhook');
+        required(['http:','https:'].includes(url.protocol) && url.hostname && !url.username && !url.password && !url.hash
+          && [...url.searchParams.keys()].length===1 && url.searchParams.getAll('key').length===1
+          && /^[A-Za-z0-9_-]{1,512}$/.test(url.searchParams.get('key')),
+          'Webhook 必须为有效的 HTTP/HTTPS 地址并且仅含一个有效 key');
         const row={id:id('channel'),name:body.name,type:'wecom',enabled:body.enabled??true,config:{verify_tls:true,timeout_seconds:10,...body.config},secret_configured:true,created_at:now(),updated_at:now()}; channels.push(row); return row;
       }
       const row=find(channels,value);

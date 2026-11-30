@@ -4,6 +4,9 @@ import os
 import tempfile
 from copy import deepcopy
 from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
 
 from fastapi import APIRouter, Depends, File as Upload, Form, Query, Request, UploadFile
 from sqlalchemy import select
@@ -21,11 +24,48 @@ router = APIRouter()
 
 @router.get('/runs')
 def runs(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), instance_id: str | None = None, workflow_id: str | None = None, kind: str | None = None, status: str | None = None, db=Depends(database, scope='function')):
+    from ..run_control import visible_query
     query = select(Run).order_by(Run.created_at.desc(), Run.id)
-    for field, value in [('instance_id', instance_id), ('workflow_id', workflow_id), ('kind', kind), ('status', status)]:
+    for field, value in [('instance_id', instance_id), ('workflow_id', workflow_id), ('kind', kind)]:
         if value:
             query = query.where(getattr(Run, field) == value)
-    return paginate(db, query, lambda run: run_json(db, run), page, page_size)
+    return paginate(db, visible_query(query, status), lambda run: run_json(db, run), page, page_size)
+
+
+class RunControlWrite(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action: Literal['pause', 'start', 'stop']
+
+
+def control_run(db, id, action, request):
+    from ..run_control import change, state
+    # Separate from the execution lock: publish a request while the worker owns that lock.
+    with advisory_lock(db.get_bind(), 'run-control:' + id) as (locked, _):
+        if not locked:
+            raise AppError('RUN_CONTROL_BUSY', '另一个运行控制请求正在处理，请稍后刷新', 409)
+        def create():
+            run = db.scalar(select(Run).where(Run.id == id).with_for_update().execution_options(populate_existing=True))
+            if run is None:
+                get(db, Run, id)
+            if not (action == 'delete' and state(db, id).get('deleted_at')):
+                with advisory_lock(db.get_bind(), 'run:' + id) as (idle, _):
+                    change(db, run, action, idle, commit=False)
+            return {**run_json(db, run, detail=True), 'run_id': id}, 200
+        if request.headers.get('Idempotency-Key'):
+            return receipt(request, db, {'action': action}, create)
+        body, _ = create()
+        db.commit()
+        return body
+
+
+@router.post('/runs/{id}/control')
+def run_control(id: str, body: RunControlWrite, request: Request, db=Depends(database, scope='function')):
+    return control_run(db, id, body.action, request)
+
+
+@router.delete('/runs/{id}')
+def delete_run(id: str, request: Request, db=Depends(database, scope='function')):
+    return control_run(db, id, 'delete', request)
 
 
 @router.get('/runs/{id}')
@@ -62,7 +102,7 @@ def selected_operations(db, run, identifiers):
     result = []
     for identifier in identifiers:
         op = get(db, Operation, identifier)
-        if op.run_id != run.id or op.step == '_request':
+        if op.run_id != run.id or op.step in {'_request', '_run_control'}:
             raise AppError('NOT_FOUND', '操作不属于本次运行', 404)
         result.append(op)
     return result
@@ -95,11 +135,14 @@ def retry(id: str, body: OperationRetry, request: Request, db=Depends(database, 
         run = db.scalar(select(Run).where(Run.id == id).with_for_update().execution_options(populate_existing=True))
         if run.status not in {'FAILED', 'PARTIAL_FAILED', 'NEEDS_REVIEW'}:
             raise AppError('RETRY_NOT_ALLOWED', '运行仍在执行或没有失败步骤', 409)
+        from ..run_control import state
+        if state(db, id).get('deleted_at'):
+            raise AppError('RETRY_NOT_ALLOWED', '已删除的运行仅保留审计，不能恢复执行', 409)
         if db.scalar(select(Run.id).where(Run.workflow_id == run.workflow_id, Run.id != id,
                                          Run.status.in_(ACTIVE_RUNS)).limit(1)):
             raise AppError('WORKFLOW_BUSY', '该工作流已有其他活动运行', 409)
         if body.all_matching:
-            query = select(Operation).where(Operation.run_id == id, BUSINESS_OPERATIONS,
+            query = select(Operation).where(Operation.run_id == id, CURRENT_BUSINESS_OPERATIONS,
                                              Operation.status.in_(['FAILED', 'UNKNOWN', 'PENDING'])).order_by(Operation.created_at, Operation.id)
             for field, value in body.filters.model_dump().items():
                 if value:
@@ -142,7 +185,10 @@ def retry(id: str, body: OperationRetry, request: Request, db=Depends(database, 
                         raise AppError('RETRY_NOT_ALLOWED', '重复元数据行的原写入操作当前不可重试', 409)
                     ops.append(owner)
                     selected_ids.add(owner.id)
-        inputs = {key: value for key, value in run.input_snapshot.items() if key != 'retry_prepared_operation_ids'}
+        inputs = {key: value for key, value in run.input_snapshot.items()
+                  if key not in {'retry_prepared_operation_ids', 'stage_retry_limit'}}
+        if body.stage_retry_limit is not None:
+            inputs['stage_retry_limit'] = body.stage_retry_limit
         if body.force_metadata_overwrite:
             replacements = {}
             identifiers = []
@@ -174,6 +220,8 @@ def retry(id: str, body: OperationRetry, request: Request, db=Depends(database, 
         return accepted(run), 202
 
     payload = body.model_dump()
+    if body.stage_retry_limit is None:
+        payload.pop('stage_retry_limit')
     if not body.force_metadata_overwrite:
         # Preserve the existing normal-retry idempotency fingerprint after adding optional flags.
         payload.pop('force_metadata_overwrite')
@@ -185,6 +233,9 @@ def retry(id: str, body: OperationRetry, request: Request, db=Depends(database, 
 def resume(id: str, body: OperationSelection, request: Request, db=Depends(database, scope='function')):
     def create():
         run = get(db, Run, id)
+        from ..run_control import state
+        if run.status in {'RUNNING', 'QUEUED', 'RECEIVING', 'AWAITING_CONFIRMATION', 'STOPPED'} or state(db, id).get('deleted_at'):
+            raise AppError('UNSAFE_RESUME', '当前运行不可通过失败项恢复，请使用运行控制入口', 409)
         if run.workflow_id:
             workflow = db.scalar(select(Workflow).where(Workflow.id == run.workflow_id).with_for_update()
                                  .execution_options(populate_existing=True))
@@ -220,7 +271,7 @@ def resume(id: str, body: OperationSelection, request: Request, db=Depends(datab
 def reconcile(id: str, body: OperationSelection, request: Request, db=Depends(database, scope='function')):
     def create():
         original = get(db, Run, id)
-        if original.config_snapshot.get('execution_mode') == 'automatic':
+        if original.config_snapshot.get('execution_mode') == 'automatic' and original.status != 'STOPPED':
             raise AppError('AUTOMATIC_WORKFLOW', '此工作流由后台自动处理，请在原运行记录中重试失败项', 409)
         ops = selected_operations(db, original, body.operation_ids)
         if any('reconcile' not in allowed_actions(db, op, original) for op in ops):
@@ -268,8 +319,9 @@ def metadata_config(db, body, settings, source_type):
         if source_type == 'sql' and any(getattr(body, key) != source.get(key, {}) for key in ['connection_id', 'sql', 'parameters']):
             invalid('SQL 预览输入与已保存工作流配置不一致')
         steps = config['steps']
+        execution['stage_retry_limit'] = config.get('stage_retry_limit', 0)
         if config.get('execution_mode') == 'automatic':
-            execution = {'execution_mode': 'automatic'}
+            execution['execution_mode'] = 'automatic'
         workflow.identity_locked = True
     return {'instance_id': body.instance_id, 'dataset_ids': body.dataset_ids, 'mapping': body.mapping,
             'timezone': body.timezone, 'steps': steps, **execution}

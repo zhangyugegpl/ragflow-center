@@ -17,6 +17,77 @@ async function automaticWorkflow(api, changes = {}) {
   return api('/workflows', write({ ...config, name: '任务开始时间增量', source, schedule: { ...config.schedule, enabled: false } }));
 }
 
+test('demo download operations expose source primary keys and leave other operations empty', async () => {
+  const api = await signedIn();
+  const operations = (await api('/runs/run_policy_01/operations')).items;
+  const download = operations.find(op => op.step === 'download' && op.file_id === 'file_policy_01');
+  assert.deepEqual(download.source_identity, { kind: 'primary_key', value: '9007199254740993' });
+  assert.ok(operations.filter(op => op.step !== 'download').every(op => op.source_identity === null));
+
+  const workflow = await automaticWorkflow(api);
+  const accepted = await api(`/workflows/${workflow.id}/runs`, write({}));
+  await finish(api, accepted.run_id);
+  const created = (await api(`/runs/${accepted.run_id}/operations`)).items.find(op => op.step === 'download');
+  assert.deepEqual(created.source_identity, { kind: 'primary_key', value: '9007199254741999' });
+});
+
+test('demo URL-only download operations expose the source URL instead of the synthetic business key', async () => {
+  const api = await signedIn();
+  const workflow = await automaticWorkflow(api, { mapping: { file_name: 'filename', file_url: 'url', metadata: { 标题: 'title' } } });
+  const accepted = await api(`/workflows/${workflow.id}/runs`, write({}));
+  await finish(api, accepted.run_id);
+  const download = (await api(`/runs/${accepted.run_id}/operations`)).items.find(op => op.step === 'download');
+  assert.deepEqual(download.source_identity, { kind: 'url', value: 'https://files.internal.example/docs/new.pdf' });
+  const files = (await api('/files', { query: { workflow_id: workflow.id } })).items;
+  assert.match(files[0].business_key, /^url_[a-f0-9]{64}$/);
+  await api(`/workflows/${workflow.id}`, { method: 'PATCH', body: { name: '变更后的工作流', source: { ...workflow.source, mapping: { ...workflow.source.mapping, file_name: 'other_filename' } } } });
+  const repeated = (await api(`/runs/${accepted.run_id}/operations`)).items.find(op => op.id === download.id);
+  assert.deepEqual(repeated.source_identity, { kind: 'url', value: 'https://files.internal.example/docs/new.pdf' });
+});
+
+test('demo failed source scan and its retry never have a file source identity', async () => {
+  const api = await signedIn();
+  const connection = await api('/connections', write({ name: '源扫描失败', type: 'postgresql', config: { host: 'db.example', port: 5432, database: 'docs', username: 'reader' }, secrets: { password: 'invalid-password' } }));
+  const workflow = await automaticWorkflow(api, { connection_id: connection.id });
+  const accepted = await api(`/workflows/${workflow.id}/runs`, write({}));
+  await finish(api, accepted.run_id);
+  const scan = (await api(`/runs/${accepted.run_id}/operations`)).items.find(op => op.input_data?.source_scan);
+  assert.equal(scan.source_identity, null);
+  await api(`/runs/${accepted.run_id}/retry`, write({ operation_ids: [scan.id] }));
+  await finish(api, accepted.run_id);
+  const attempts = (await api(`/runs/${accepted.run_id}/operations`, { query: { include_history: true } })).items;
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts.every(op => op.source_identity === null));
+});
+
+test('demo stage retry defaults and explicit recovery overrides match frozen API contracts', async () => {
+  const api = await signedIn();
+  const legacy = await api('/workflows/wf_policy');
+  assert.equal(legacy.stage_retry_limit, 0);
+  const { id, cursor, identity_locked, updated_at, next_due_at, stage_retry_limit, ...config } = legacy;
+  const created = await api('/workflows', write({ ...config, name: 'retry config' }));
+  assert.equal(created.stage_retry_limit, 2);
+  const before = await api('/runs/run_policy_01');
+  const failed = (await api('/runs/run_policy_01/operations')).items.find(op => op.status === 'FAILED');
+  await api('/runs/run_policy_01/retry', write({ operation_ids: [failed.id], stage_retry_limit: 5 }));
+  const after = await finish(api, 'run_policy_01');
+  assert.equal(after.input_snapshot.stage_retry_limit, 5);
+  assert.deepEqual(after.config_snapshot, before.config_snapshot);
+  assert.equal((await api('/workflows/wf_policy')).stage_retry_limit, 0);
+  assert.equal(after.operation_counts.FAILED, 0);
+  assert.equal((await api('/runs/run_policy_01/operations')).items.some(op => op.id === failed.id), false);
+  assert.equal((await api('/runs/run_policy_01/operations', { query: { include_history: true } })).items.some(op => op.id === failed.id), true);
+});
+
+test('demo rejects malformed recovery limits before changing the original run', async () => {
+  for (const stage_retry_limit of [-1, 6, true, '2', 1.5, null]) {
+    const api = await signedIn();
+    const selected = (await api('/runs/run_policy_01/operations')).items.find(op => op.status === 'FAILED');
+    await assert.rejects(api('/runs/run_policy_01/retry', write({ operation_ids: [selected.id], stage_retry_limit })), /阶段.*重试/);
+    assert.equal((await api('/runs/run_policy_01')).status, 'PARTIAL_FAILED');
+  }
+});
+
 test('demo freezes automatic SQL windows and advances only successful normal runs to their start time', async () => {
   const api = await signedIn();
   const workflow = await automaticWorkflow(api);
@@ -315,11 +386,11 @@ test('demo parse rounds count load only in the selected knowledge bases', async 
   const run = await finish(api, accepted.run_id);
   assert.equal(run.round_summary.load_count, 1);
   assert.equal(run.round_summary.blocked_reason, null);
-  assert.equal(run.round_summary.submitted_count, 4);
+  assert.equal(run.round_summary.submitted_count, 5);
   assert.equal((await api(`/runs/${run.id}/operations`)).items.every(op => op.dataset_id === 'kb_archive'), true);
 });
 
-test('demo metadata in another knowledge base does not block parsing, while selected metadata does', async () => {
+test('demo pending metadata does not block parsing in either knowledge base', async () => {
   const api = await signedIn();
   const form = new FormData();
   form.append('file', new Blob(['doc_id,title\ndoc_archive_03,更新标题'], { type: 'text/csv' }), 'metadata.csv');
@@ -330,12 +401,12 @@ test('demo metadata in another knowledge base does not block parsing, while sele
   const metadata = (await api(`/runs/${preview.run_id}/operations`)).items[0];
   assert.equal(metadata.dataset_id, 'kb_archive');
   assert.ok(metadata.sent_at);
-  for (const [dataset, blocked] of [['kb_history', null], ['kb_archive', 'UPSTREAM_PENDING']]) {
+  for (const dataset of ['kb_history', 'kb_archive']) {
     await api('/connections/conn_ragflow_b/parse-policy', { method: 'PUT', body: { dataset_ids: [dataset], enabled: false, interval_minutes: 30, running_threshold: 20, round_limit: 60 } });
     const accepted = await api('/connections/conn_ragflow_b/parse-policy/run', write());
     const run = await finish(api, accepted.run_id);
-    assert.equal(run.round_summary.blocked_reason, blocked);
-    assert.equal(run.round_summary.submitted_count > 0, blocked === null);
+    assert.equal(run.round_summary.blocked_reason, null);
+    assert.equal(run.round_summary.submitted_count > 0, true);
   }
 });
 
@@ -375,6 +446,40 @@ test('all directory files share one newly created remote folder', async () => {
   const files = (await api('/files', { query: { import_run_id: run.run_id } })).items;
   assert.equal(new Set(files.map(file => file.folder_id)).size, 1);
   assert.equal((await api(`/workflows/${workflow.id}`)).identity_locked, true);
+});
+
+test('demo upload naming follows the saved target option while retaining source names', async () => {
+  for (const unique of [undefined, false, true]) {
+    const api = await signedIn();
+    const original = await api('/workflows/wf_import');
+    const { id, cursor, identity_locked, updated_at, next_due_at, ...config } = original;
+    const folder = { mode: 'create', name: '文件命名验收', ...(unique === undefined ? {} : { filename_unique: unique }) };
+    const workflow = await api('/workflows', write({ ...config, name: '文件命名验收', steps: ['upload'], folder }));
+    assert.equal((await api(`/workflows/${workflow.id}`)).folder.filename_unique, unique);
+    const accepted = await api('/imports', write({ workflow_id: workflow.id,
+      entries: ['first/same.txt', 'second/same.txt'].map(relative_path => ({ relative_path, size_bytes: 0, last_modified_ms: 1 })) }));
+    for (const file of (await api(`/imports/${accepted.run_id}/files`)).items) {
+      const content = new FormData(); content.append('file', new Blob(['']), file.upload_name);
+      await api(`/imports/${accepted.run_id}/files/${file.file_id}/content`, { method: 'PUT', body: content });
+    }
+    await api(`/imports/${accepted.run_id}/complete`, write());
+    await finish(api, accepted.run_id);
+    const files = (await api('/files', { query: { import_run_id: accepted.run_id } })).items;
+    assert.equal(files.length, 2);
+    assert.ok(files.every(file => file.original_name === 'same.txt'));
+    if (unique) {
+      assert.ok(files.every(file => /^same__.+\.txt$/.test(file.upload_name)));
+      assert.equal(new Set(files.map(file => file.upload_name)).size, 2);
+    } else assert.deepEqual(files.map(file => file.upload_name), ['same.txt', 'same(1).txt']);
+    const uploaded = (await api(`/connections/${workflow.instance_id}/files`, { query: { folder_id: files[0].folder_id } })).items;
+    for (const file of files) assert.equal(uploaded.find(remote => remote.id === file.remote_file_id).name, file.upload_name);
+    const frozenNames = files.map(file => file.upload_name);
+    await api(`/workflows/${workflow.id}`, { method: 'PATCH', body: { folder: { ...folder, filename_unique: !unique } } });
+    assert.equal((await api(`/runs/${accepted.run_id}`)).config_snapshot.folder.filename_unique, unique);
+    const repeated = await api(`/workflows/${workflow.id}/runs`, write({ file_ids: files.map(file => file.id) }));
+    await finish(api, repeated.run_id);
+    assert.deepEqual((await api('/files', { query: { import_run_id: accepted.run_id } })).items.map(file => file.upload_name), frozenNames);
+  }
 });
 
 test('metadata preview freezes input and CSV preserves quoted values and false text', async () => {
@@ -475,8 +580,10 @@ test('demo retry is queued in the original run, preserves success and excludes s
   assert.equal(accepted.run_id, 'run_policy_01');
   await finish(api, accepted.run_id);
   const after = await api('/runs/run_policy_01/operations');
-  assert.equal(after.items.find(op => op.id === failed.id).status, 'FAILED');
-  assert.equal(after.items.find(op => op.id === failed.id).retry_allowed, false);
+  assert.equal(after.items.some(op => op.id === failed.id), false);
+  const history = await api('/runs/run_policy_01/operations', { query: { include_history: true } });
+  assert.equal(history.items.find(op => op.id === failed.id).status, 'FAILED');
+  assert.equal(history.items.find(op => op.id === failed.id).retry_allowed, false);
   assert.ok(after.items.some(op => op.step === failed.step && op.attempt === 2 && op.status === 'SUCCEEDED'));
   assert.deepEqual(after.items.filter(op => succeeded.includes(op.id)).map(op => op.id), succeeded);
 });

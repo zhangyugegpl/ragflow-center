@@ -11,40 +11,64 @@ import RunOverview from './RunOverview.vue'
 import { statusNames } from '../status.mjs'
 
 const props = defineProps({ runId: String })
-const emit = defineEmits(['run', 'resume-import'])
+const emit = defineEmits(['run', 'resume-import', 'deleted'])
 const run = ref(null), operations = ref({ items: [], page: 1, total: null, has_more: false })
 const refreshedAt = ref(''), operationHeading = ref(null), previewBox = ref(null)
 const busy = ref(false), actionBusy = ref(false), error = ref(''), selected = ref([]), action = ref('retry'), allMatching = ref(false), pageSize = ref(20)
 const filters = reactive({ step: '', status: '', file_id: '', document_id: '' })
 const appliedFilters = ref({ step: '', status: '', file_id: '', document_id: '' }), selectionVersion = ref(0)
+const stageRetryLimit = ref(0)
+let retryLimitRun = ''
 const states = ['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'UNKNOWN']
-const steps = ['download', 'upload', 'map', 'metadata', 'parse_ready', 'parse', 'analyze', 'reconcile']
-const stepNames = { download: '下载', upload: '上传', map: '首次映射', metadata: '元数据', parse_ready: '解析候选就绪', parse: '解析', analyze: '错误分析', reconcile: '核对' }
+const steps = ['source_scan', 'download', 'upload', 'map', 'metadata', 'parse_ready', 'parse', 'analyze', 'reconcile']
+const stepNames = { source_scan: '读取来源', download: '下载', upload: '上传', map: '首次映射', metadata: '元数据', parse_ready: '解析候选就绪', parse: '解析', analyze: '错误分析', reconcile: '核对' }
 const triggerNames = { MANUAL: '手动触发', CRON: '定时触发', POLL: '自动检查', WORKFLOW: '工作流触发', SCHEDULE: '定时触发' }
 let timer, generation = 0, mounted = true
-const needsPolling = computed(() => ['QUEUED', 'RUNNING'].includes(run.value?.status) || (run.value?.operation_counts?.RUNNING || 0) > 0 || operations.value.items.some(item => item.step === 'parse' && item.status === 'RUNNING'))
+const needsPolling = computed(() => {
+  if (run.value?.status === 'DELETED') return false
+  const pendingParse = operations.value.items.some(item => item.step === 'parse' && item.status === 'RUNNING')
+  const remoteParsing = run.value?.kind === 'PARSE_ROUND' && ((run.value.operation_counts?.RUNNING || 0) > 0 || pendingParse)
+  if (['PAUSED', 'STOPPED'].includes(run.value?.status)) return remoteParsing
+  return ['QUEUED', 'RUNNING', 'PAUSING', 'STOPPING'].includes(run.value?.status) || (run.value?.operation_counts?.RUNNING || 0) > 0 || pendingParse
+})
+const controlActions = computed(() => ['pause', 'start', 'stop', 'delete'].filter(kind => run.value?.control_actions?.includes(kind)))
+const controlNames = { pause: '暂停', start: '启动 / 继续', stop: '停止', delete: '删除记录' }
 const canExecute = computed(() => run.value?.status === 'AWAITING_CONFIRMATION' && run.value?.preview_summary?.target_count > 0)
 const canDiscard = computed(() => ['RECEIVING', 'AWAITING_CONFIRMATION'].includes(run.value?.status))
 const automatic = computed(() => (run.value?.execution_mode || run.value?.config_snapshot?.execution_mode) === 'automatic')
 const workflowRun = computed(() => !!run.value?.workflow_id && ['WORKFLOW', 'IMPORT', 'METADATA'].includes(run.value?.kind))
+const recoveryActions = computed(() => run.value?.status === 'DELETED' ? [] : run.value?.status === 'STOPPED' ? ['reconcile'] : [...(workflowRun.value ? ['retry', 'force_metadata_overwrite'] : []), ...(!automatic.value ? ['resume', 'reconcile'] : [])])
+const recoveryNames = { retry: '原运行重试', force_metadata_overwrite: '强制覆盖元数据', resume: '安全恢复', reconcile: '只读核对' }
 const forceMetadata = computed(() => action.value === 'force_metadata_overwrite')
 const draftOperationFilters = computed(() => ({ step: forceMetadata.value ? 'metadata' : filters.step || '', status: filters.status || '', file_id: filters.file_id || '', document_id: filters.document_id || '' }))
 const operationFilters = computed(() => ({ ...appliedFilters.value }))
 const filtersPending = computed(() => JSON.stringify(draftOperationFilters.value) !== JSON.stringify(operationFilters.value))
-const selectionDisabled = computed(() => busy.value || actionBusy.value || filtersPending.value || !!error.value)
-const selectionScope = computed(() => JSON.stringify([props.runId, action.value, operationFilters.value, selectionVersion.value]))
-const canSendSelection = computed(() => !selectionDisabled.value && !['QUEUED', 'RUNNING', 'RECEIVING', 'AWAITING_CONFIRMATION'].includes(run.value?.status) && (allMatching.value || (selected.value.length > 0 && selected.value.every(item => allowed(item, action.value)))))
+const selectionDisabled = computed(() => busy.value || actionBusy.value || filtersPending.value || !!error.value || run.value?.status === 'DELETED')
+const selectionScope = computed(() => JSON.stringify([props.runId, action.value, operationFilters.value, selectionVersion.value, stageRetryLimit.value]))
+const validRetryLimit = computed(() => Number.isInteger(stageRetryLimit.value) && stageRetryLimit.value >= 0 && stageRetryLimit.value <= 5)
+const canSendSelection = computed(() => {
+  if (selectionDisabled.value) return false
+  if (run.value?.status === 'STOPPED') return action.value === 'reconcile' && !allMatching.value && selected.value.length > 0 && selected.value.every(item => allowed(item, 'reconcile'))
+  return (action.value !== 'retry' || validRetryLimit.value) && !['QUEUED', 'RUNNING', 'RECEIVING', 'AWAITING_CONFIRMATION', 'PAUSING', 'PAUSED', 'STOPPING', 'DELETED'].includes(run.value?.status) && (allMatching.value || (selected.value.length > 0 && selected.value.every(item => allowed(item, action.value))))
+})
 function allowed(item, kind) {
+  if (run.value?.status === 'DELETED') return false
+  if (run.value?.status === 'STOPPED') return kind === 'reconcile' && item.allowed_actions?.includes('reconcile') === true
   if (kind === 'retry') return workflowRun.value && item.retry_allowed === true
   if (kind === 'force_metadata_overwrite') return workflowRun.value && item.step === 'metadata' && item.allowed_actions?.includes(kind)
   return item.allowed_actions?.includes(kind) && (kind !== 'resume' || ['FAILED', 'PENDING'].includes(item.status))
 }
 function display(value) { return value === undefined ? '—' : JSON.stringify(value) }
+function sourceIdentity(item) { return item.step === 'download' ? item.source_identity?.value ?? '—' : '—' }
 function metadataNeedsReview(item) {
   if (item.step !== 'metadata' || !['FAILED', 'UNKNOWN'].includes(item.status) || item.result?.superseded_by) return false
-  return item.result?.metadata_read_verified === false || item.result?.requires_metadata_overwrite === true || item.error?.code === 'METADATA_UNVERIFIED' || item.result?.error?.code === 'METADATA_UNVERIFIED'
+  return item.result?.requires_metadata_overwrite === true
 }
-function metadataOldValue(item, value) { return metadataNeedsReview(item) ? '未知 / 待核对' : display(value) }
+function metadataOldValue(item, value) {
+  const unverified = item.step === 'metadata' && ['FAILED', 'UNKNOWN'].includes(item.status) && !item.result?.superseded_by &&
+    (item.result?.metadata_read_verified === false || item.error?.code === 'METADATA_UNVERIFIED' || item.result?.error?.code === 'METADATA_UNVERIFIED')
+  return metadataNeedsReview(item) || unverified ? '未知 / 待核对' : display(value)
+}
 function stopPoll() { clearTimeout(timer) }
 async function load(page = operations.value.page || 1, quiet = false, filterSnapshot) {
   stopPoll()
@@ -61,21 +85,39 @@ async function load(page = operations.value.page || 1, quiet = false, filterSnap
     ])
     if (!mounted || token !== generation) return
     run.value = detail; operations.value = rows; refreshedAt.value = new Date().toISOString()
+    if (retryLimitRun !== id) { stageRetryLimit.value = detail.config_snapshot?.stage_retry_limit ?? 0; retryLimitRun = id }
     if (filterSnapshot) { appliedFilters.value = requestedFilters; selectionVersion.value++ }
-    if (!workflowRun.value && action.value === 'retry') action.value = 'resume'
+    if (detail.status === 'STOPPED') action.value = 'reconcile'
+    else if (!workflowRun.value && action.value === 'retry') action.value = 'resume'
     if (needsPolling.value) timer = setTimeout(() => load(operations.value.page, true), 3000)
   } catch (cause) {
     if (mounted && token === generation) { error.value = cause.message; notifyError(cause) }
   } finally { if (token === generation) busy.value = false }
 }
 function applyFilters() { return load(1, false, draftOperationFilters.value) }
+async function controlRun(kind) {
+  if (busy.value || actionBusy.value || !controlActions.value.includes(kind)) return
+  const id = props.runId, name = run.value?.config_snapshot?.name || id
+  actionBusy.value = true; stopPoll(); generation++; error.value = ''
+  try {
+    if (kind === 'stop') await ElMessageBox.confirm(`确认停止运行「${name}」（${id}）？不再领取新操作，等待在途请求安全收尾；已有文件和结果保留。${run.value.kind === 'PARSE_ROUND' ? '远端已受理的解析仍会继续。' : ''}`, '停止运行', { type: 'warning', confirmButtonText: '停止运行', cancelButtonText: '返回' })
+    if (kind === 'delete') await ElMessageBox.confirm(`确认删除运行「${name}」（${id}）？只隐藏运行记录，保留已有文件、元数据和审计记录。`, '删除运行记录', { type: 'warning', confirmButtonText: '删除记录', cancelButtonText: '返回' })
+    if (!mounted || id !== props.runId || !controlActions.value.includes(kind)) return
+    const result = await api(`/runs/${encodeURIComponent(id)}${kind === 'delete' ? '' : '/control'}`, kind === 'delete' ? { method: 'DELETE', idempotent: true } : { method: 'POST', body: { action: kind }, idempotent: true })
+    if (!mounted || id !== props.runId) return
+    run.value = result; selected.value = []; allMatching.value = false; refreshedAt.value = new Date().toISOString()
+    if (result.status === 'STOPPED') action.value = 'reconcile'
+    if (kind === 'delete') emit('deleted', id)
+  } catch (cause) { if (!['cancel', 'close'].includes(cause)) { error.value = cause.message; notifyError(cause) } }
+  finally { actionBusy.value = false; if (mounted && id === props.runId && needsPolling.value && !error.value) timer = setTimeout(() => load(operations.value.page, true), 3000) }
+}
 async function nextAction(next) {
   if (busy.value || actionBusy.value) return
   if (next.target === 'refresh') return load()
   if (next.target === 'import') { emit('resume-import', props.runId); return }
   if (next.target === 'preview') { previewBox.value?.scrollIntoView({ block: 'start' }); return }
   if (next.target === 'operations') {
-    action.value = workflowRun.value ? 'retry' : 'resume'
+    action.value = run.value?.status === 'STOPPED' ? 'reconcile' : workflowRun.value ? 'retry' : 'resume'
     Object.assign(filters, { step: next.step || '', status: next.status || '', file_id: '', document_id: '' })
     await applyFilters()
     operationHeading.value?.scrollIntoView({ block: 'start' })
@@ -104,6 +146,7 @@ async function recover() {
   if (actionBusy.value || !canSendSelection.value) return
   const id = props.runId, scope = selectionScope.value, force = forceMetadata.value
   const body = retryBody(selected.value, allMatching.value, operationFilters.value)
+  if (action.value === 'retry') body.stage_retry_limit = stageRetryLimit.value
   const path = force ? 'retry' : action.value
   actionBusy.value = true; stopPoll()
   try {
@@ -124,6 +167,7 @@ watch(selectionScope, () => { selected.value = []; allMatching.value = false }, 
 watch(action, value => { if (value === 'force_metadata_overwrite') { filters.step = 'metadata'; applyFilters() } }, { flush: 'sync' })
 watch(() => props.runId, () => {
   stopPoll(); generation++; run.value = null; refreshedAt.value = ''; selected.value = []; allMatching.value = false; action.value = 'retry'
+  stageRetryLimit.value = 0; retryLimitRun = ''
   Object.assign(filters, { step: '', status: '', file_id: '', document_id: '' })
   appliedFilters.value = { step: '', status: '', file_id: '', document_id: '' }
   operations.value = { items: [], page: 1, total: null, has_more: false }; load(1)
@@ -138,6 +182,10 @@ onUnmounted(() => { mounted = false; generation++; stopPoll() })
     <template v-if="run">
       <div class="run-title"><strong>{{ run.workflow_name || run.config_snapshot?.name || '运行记录' }}</strong><span class="code">{{ run.id }}</span><span class="muted">{{ triggerNames[run.trigger] || run.trigger }}</span></div>
       <RunOverview :run="run" :refreshed-at="refreshedAt" :disabled="busy || actionBusy" @next="nextAction" />
+      <div v-if="controlActions.length" class="toolbar" aria-label="运行控制">
+        <el-button v-for="kind in controlActions" :key="kind" :type="['stop', 'delete'].includes(kind) ? 'danger' : kind === 'start' ? 'primary' : 'default'" :plain="kind === 'stop' || kind === 'delete'" :disabled="busy || actionBusy" @click="controlRun(kind)">{{ kind === 'start' && run.status === 'PAUSED' ? '继续' : controlNames[kind] }}</el-button>
+        <span v-if="run.kind === 'PARSE_ROUND'" class="hint">暂停或停止只停止后续提交，远端已受理的解析仍会继续。</span>
+      </div>
       <el-descriptions :column="2" border>
         <el-descriptions-item label="目标实例">{{ run.instance_id || '—' }}</el-descriptions-item>
         <el-descriptions-item label="工作流">{{ run.workflow_name || run.config_snapshot?.name || (run.workflow_id ? '历史工作流' : '独立操作') }}<div v-if="run.workflow_id" class="code hint">{{ run.workflow_id }}</div></el-descriptions-item>
@@ -148,7 +196,8 @@ onUnmounted(() => { mounted = false; generation++; stopPoll() })
         <el-descriptions-item label="创建 / 开始">{{ formatTime(run.created_at) }} / {{ formatTime(run.started_at) }}</el-descriptions-item>
         <el-descriptions-item label="结束">{{ formatTime(run.finished_at) }}</el-descriptions-item>
       </el-descriptions>
-      <el-alert v-if="automatic" title="自动执行：失败和待核对项由后台自动检查；可在当前运行中重试失败项，成功项会保留。" type="info" :closable="false" />
+      <el-alert v-if="run.status === 'STOPPED'" title="本次运行已停止：仅可对服务端允许的未决操作只读核对，不会重新启动任务或发送重试写请求。" type="info" :closable="false" />
+      <el-alert v-else-if="automatic && run.status !== 'DELETED'" title="自动执行：失败和待核对项由后台自动检查；可在当前运行中重试失败项，成功项会保留。" type="info" :closable="false" />
       <div v-if="run.incremental_window" class="summary-box">
         <h3>{{ run.incremental_window.upper_bound_applied === false ? '增量时间参数' : '增量查询范围（左闭右开）' }}</h3>
         <el-descriptions :column="1">
@@ -199,11 +248,15 @@ onUnmounted(() => { mounted = false; generation++; stopPoll() })
       </div>
       <el-alert v-if="filtersPending" title="筛选已修改，查询后才能选择和批量操作。当前列表仍显示已应用的范围。" type="warning" :closable="false" />
       <p class="hint" role="status" aria-live="polite">已应用范围：{{ operationFilters.step ? stepNames[operationFilters.step] || operationFilters.step : '全部步骤' }} · {{ statusNames[operationFilters.status] || '全部状态' }}<template v-if="operationFilters.file_id"> · 本地文件 {{ operationFilters.file_id }}</template><template v-if="operationFilters.document_id"> · 文档 {{ operationFilters.document_id }}</template>。跨页全选和批量提交使用此范围。</p>
-      <div class="toolbar">
-        <el-radio-group v-model="action" :disabled="actionBusy"><el-radio-button v-if="workflowRun" value="retry">原运行重试</el-radio-button><el-radio-button v-if="workflowRun" value="force_metadata_overwrite">强制覆盖元数据</el-radio-button><template v-if="!automatic"><el-radio-button value="resume">安全恢复</el-radio-button><el-radio-button value="reconcile">只读核对</el-radio-button></template></el-radio-group>
+      <div v-if="recoveryActions.length" class="toolbar">
+        <el-radio-group v-model="action" :disabled="actionBusy"><el-radio-button v-for="kind in recoveryActions" :key="kind" :value="kind">{{ recoveryNames[kind] }}</el-radio-button></el-radio-group>
+        <label v-if="action === 'retry' && workflowRun" class="hint">本轮阶段自动重试次数 <el-input-number v-model="stageRetryLimit" :min="0" :max="5" :precision="0" :step="1" step-strictly :disabled="actionBusy || busy" aria-label="本轮阶段自动重试次数" /></label>
         <el-button :type="forceMetadata ? 'danger' : 'primary'" :loading="actionBusy" :disabled="!canSendSelection" @click="recover">{{ forceMetadata ? (allMatching ? '覆盖当前筛选所有元数据项（跨页）' : `覆盖所选 ${selected.length} 项`) : `${action === 'retry' ? '在本次运行重试' : action === 'resume' ? '恢复' : '核对'}${allMatching ? '当前筛选所有可重试项' : `所选 ${selected.length} 项`}` }}</el-button>
       </div>
-      <p v-if="forceMetadata" class="hint">仅选择服务端允许强制覆盖的元数据操作。全选所有覆盖当前筛选的全部可操作项（跨页）；提交前需确认映射字段覆盖，未映射旧字段可能保留或删除。</p>
+      <p v-if="forceMetadata && run.status !== 'DELETED'" class="hint">仅选择服务端允许强制覆盖的元数据操作。全选所有覆盖当前筛选的全部可操作项（跨页）；提交前需确认映射字段覆盖，未映射旧字段可能保留或删除。</p>
+      <p v-if="run.status === 'STOPPED'" class="hint">选择允许核对的未决操作，仅读取远端现有结果；核对后原运行仍保持已停止，未决结果确认前不能删除。</p>
+      <p v-else-if="run.status === 'DELETED'" class="hint">此记录仅供只读审计。</p>
+      <p v-else-if="action === 'retry'" class="hint">本轮次数仅用于这次原运行恢复，不修改工作流或原冻结配置；0 表示本次主动恢复后不额外自动重试。</p>
       <p v-else class="hint">仅重试失败、待处理和待核对的当前操作；后台先核实远端结果，已成功和已替代的尝试不会重放。跨页全选覆盖当前筛选的所有可操作项。</p>
       <SelectionTable :data="operations.items" v-model:selected="selected" v-model:all-matching="allMatching" :scope="selectionScope" :server-selection="action === 'retry' || forceMetadata" :load-all="() => allPages(`/runs/${encodeURIComponent(runId)}/operations`, { ...operationFilters })" :selectable="row => allowed(row, action)" :disabled="selectionDisabled" empty-text="当前范围没有操作">
         <el-table-column type="expand">
@@ -212,6 +265,7 @@ onUnmounted(() => { mounted = false; generation++; stopPoll() })
               <el-descriptions :column="2" border>
                 <el-descriptions-item label="操作 ID"><span class="code">{{ row.id }}</span></el-descriptions-item>
                 <el-descriptions-item label="尝试">{{ row.attempt }}</el-descriptions-item>
+                <el-descriptions-item v-if="row.step === 'download'" label="源文件主键 / URL"><span class="code source-identity">{{ sourceIdentity(row) }}</span></el-descriptions-item>
                 <el-descriptions-item label="发送 / 受理">{{ formatTime(row.sent_at) }} / {{ formatTime(row.accepted_at) }}</el-descriptions-item>
                 <el-descriptions-item label="确认">{{ formatTime(row.confirmed_at) }}</el-descriptions-item>
               </el-descriptions>
@@ -237,7 +291,8 @@ onUnmounted(() => { mounted = false; generation++; stopPoll() })
           </template>
         </el-table-column>
         <el-table-column label="步骤" width="125"><template #default="{ row }">{{ stepNames[row.step] || row.step }}</template></el-table-column>
-        <el-table-column label="状态" width="140"><template #default="{ row }"><StatusBadge :status="row.status" /><div v-if="row.step === 'parse' && row.status === 'RUNNING' && row.accepted_at" class="hint">已受理，等待终态</div></template></el-table-column>
+        <el-table-column label="状态" width="140"><template #default="{ row }"><StatusBadge :status="row.status" :label="row.step === 'parse' && row.status === 'UNKNOWN' ? '结果确认中' : ''" /><div v-if="metadataNeedsReview(row)" class="hint">需人工决定是否覆盖</div><div v-else-if="row.status === 'FAILED' && row.result?.write_uncertain" class="hint">结果未确认，保留防重复写入保护</div><div v-if="row.step === 'parse' && row.status === 'RUNNING' && row.accepted_at" class="hint">已受理，等待终态</div><div v-if="row.step === 'parse' && row.status === 'UNKNOWN'" class="hint">后台继续只读核实，无需人工处理</div></template></el-table-column>
+        <el-table-column label="源文件主键 / URL" width="260" show-overflow-tooltip><template #default="{ row }"><span class="code">{{ sourceIdentity(row) }}</span></template></el-table-column>
         <el-table-column label="文件 / 文档" min-width="190"><template #default="{ row }"><div class="code">{{ row.file_id || '—' }}</div><div class="code">{{ row.document_id || row.result?.target?.document_id || '—' }}</div></template></el-table-column>
         <el-table-column label="知识库" min-width="150"><template #default="{ row }"><span class="code">{{ row.dataset_id || row.result?.target?.dataset_id || '—' }}</span></template></el-table-column>
         <el-table-column label="行 / 错误 / 结果" min-width="230"><template #default="{ row }"><span v-if="metadataNeedsReview(row)">旧值：未知 / 待核对 · </span><span v-if="row.result?.row_number != null">行 {{ row.result.row_number }} · </span><span v-if="row.error || row.result?.error">{{ (row.error || row.result.error).code }}：{{ (row.error || row.result.error).message }}</span><span v-else-if="row.result?.skipped">已跳过：{{ row.result.reason }}</span><span v-else>{{ row.result?.changes ? `${row.result.changes.length} 个拟变更字段` : '展开查看详情' }}</span></template></el-table-column>
@@ -254,6 +309,7 @@ onUnmounted(() => { mounted = false; generation++; stopPoll() })
 .summary-box { padding:16px; border:1px solid var(--border,#e2e8f0); border-radius:8px; }
 .operation-filters :deep(.el-select), .operation-filters :deep(.el-input) { width:170px; }
 .operation-expanded { padding:16px 24px; }
+.source-identity { white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
 .snapshot { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; max-height:320px; overflow:auto; }
 @media(max-width:700px) { .operation-expanded { padding:12px; } .run-title .code { overflow-wrap:anywhere; } }
 </style>

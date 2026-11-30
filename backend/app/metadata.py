@@ -143,50 +143,94 @@ def _metadata_config(run):
     return config.get('mapping', source.get('mapping')), config.get('timezone', source.get('timezone', 'Asia/Shanghai'))
 
 
-def preview_metadata(db, run, remote, settings):
-    from .executor import check_guard, error_value
-    from .automation import automatic
+def _preview_row(op):
+    row = dict(op.input_data['source_values'])
+    restore = {'datetime': datetime.fromisoformat, 'date': date.fromisoformat, 'decimal': Decimal}
+    for column, kind in op.input_data.get('_source_types', {}).items():
+        row[column] = restore[kind](row[column])
+    return row
+
+
+def _preview_placeholder(db, run, row, number, metadata_source, version):
     from .integrations.sources import serialize_source_value
+    saved = serialize_source_value(row)
+    kinds = {column: ('datetime' if isinstance(value, datetime) else 'date' if isinstance(value, date) else 'decimal')
+             for column, value in row.items() if isinstance(value, (datetime, date, Decimal))}
+    op = Operation(run_id=run.id, step='metadata', input_data={'source_values': saved, '_source_types': kinds,
+        'preview': True, 'metadata_source': metadata_source, 'source_version': version}, result={'row_number': number,
+        'source_values': saved, 'target': None, 'changes': [], 'metadata_read_verified': False, 'valid': False})
+    db.add(op)
+    db.flush()
+    return op
+
+
+def preview_metadata(db, run, remote, settings):
+    from .executor import check_guard, failed
+    from .automation import automatic
+    from .stage_retry import managed, tracked_reads
     config = run.config_snapshot
     mapping, timezone = _metadata_config(run)
     source = config.get('source', run.input_snapshot)
     metadata_source = 'sql:' + str(source.get('connection_id', 'csv')) + ':' + hashlib.sha256(str(source.get('sql', 'csv')).encode()).hexdigest()
     version = run.created_at.isoformat()
-    previous = list(db.scalars(select(Operation).where(Operation.run_id == run.id, Operation.step == 'metadata')))
-    if previous:
-        # An interrupted SQL preview may have consumed only a prefix: regenerate it before confirmation.
-        if run.result.get('preview_complete'):
-            run.status = 'RUNNING' if automatic(run) else 'AWAITING_CONFIRMATION'
-            db.commit()
-            return
+    previous = [op for op in db.scalars(select(Operation).where(Operation.run_id == run.id, Operation.step == 'metadata'))
+                if not op.input_data.get('source_scan') and not op.result.get('superseded_by')]
+    if run.result.get('preview_complete'):
+        run.status = 'RUNNING' if automatic(run) else 'AWAITING_CONFIRMATION'
+        db.commit()
+        return
+    if not run.result.get('preview_source_complete'):
+        # Arbitrary SQL has no stable resume key. Only a complete source snapshot may publish targets.
+        if any(op.sent_at or op.document_ref_id or 'values' in op.input_data for op in previous):
+            raise AppError('SOURCE_SNAPSHOT_INCOMPLETE', '旧预览输入快照不完整，已保留冻结目标和值，不能重新查询覆盖', 409)
         for op in previous:
-            if op.sent_at:
-                raise AppError('PREVIEW_ALREADY_SENT', '已发送元数据操作不能重新生成预览', 409)
             db.delete(op)
         db.commit()
+        previous = []
+        if managed(run):
+            for number, row in enumerate(_rows(db, run, settings), 1):
+                check_guard(db)
+                previous.append(_preview_placeholder(db, run, row, number, metadata_source, version))
+                db.commit()
+            run.result = {**run.result, 'preview_source_complete': True}
+            db.commit()
+    if run.result.get('preview_source_complete'):
+        records = iter(sorted(previous, key=lambda op: op.result['row_number']))
+    else:
+        records = (_preview_placeholder(db, run, row, number, metadata_source, version)
+                   for number, row in enumerate(_rows(db, run, settings), 1))
     grouped, ops = {}, []
-    for number, row in enumerate(_rows(db, run, settings), 1):
+    for op in records:
         check_guard(db)
-        saved = serialize_source_value(row)
-        op = Operation(run_id=run.id, step='metadata', input_data={'source_values': saved, 'preview': True,
-            'metadata_source': metadata_source, 'source_version': version}, result={'row_number': number,
-            'source_values': saved, 'target': None, 'changes': [], 'metadata_read_verified': False, 'valid': False})
-        db.add(op)
-        db.flush()
+        if op.document_ref_id or 'values' in op.input_data or op.sent_at:
+            if (not op.result.get('valid') and op.sent_at is None and op.error is None
+                    and op.status in {'PENDING', 'RUNNING'}):
+                revalidate_preview_operation(db, run, op, remote)
+                db.commit()
+            if op.result.get('valid'):
+                grouped.setdefault((op.dataset_id, op.document_id), []).append(op)
+            ops.append(op)
+            continue
         try:
+            row = _preview_row(op)
             values = normalized_values(row, mapping['metadata'], timezone)
-            local = locate(db, run.instance_id, config['dataset_ids'], row, mapping, remote)
-            op.document_ref_id, op.dataset_id, op.document_id = local.id, local.dataset_id, local.document_id
-            op.file_id = local.file_id
-            op.input_data = {**op.input_data, 'values': values}
-            old, verified = remote.read_metadata(local.dataset_id, local.document_id)
+            with tracked_reads(db, remote, op):
+                local = locate(db, run.instance_id, config['dataset_ids'], row, mapping, remote)
+                op.document_ref_id, op.dataset_id, op.document_id = local.id, local.dataset_id, local.document_id
+                op.file_id = local.file_id
+                op.input_data = {**op.input_data, 'values': values}
+                op.result = {**op.result, 'old_metadata_unconfirmed': True}
+                old, verified = remote.read_metadata(local.dataset_id, local.document_id)
             op.result = {**op.result, 'target': {'dataset_id': local.dataset_id, 'document_id': local.document_id}, 'metadata_read_verified': verified}
             safe_old_metadata(old, verified)
             changes = [{'field': key, 'old_value': old.get(key), 'new_value': value} for key, value in values.items() if key not in old or old[key] != value or type(old[key]) is not type(value)]
-            op.result = {**op.result, 'changes': changes, 'valid': True, 'unchanged': not changes}
+            op.result = {**op.result, 'changes': changes, 'valid': True, 'unchanged': not changes,
+                         'old_metadata_unconfirmed': False}
             grouped.setdefault((local.dataset_id, local.document_id), []).append(op)
         except Exception as error:
-            op.status, op.error = 'FAILED', error_value(error)
+            failed(op, error)
+            if getattr(error, 'code', None) == 'UNSAFE_OLD_METADATA':
+                op.result = {**op.result, 'requires_metadata_overwrite': True, 'old_metadata_unconfirmed': False}
         ops.append(op)
         db.commit()
     for duplicates in grouped.values():
@@ -199,7 +243,7 @@ def preview_metadata(db, run, remote, settings):
             for op in duplicates[1:]:
                 op.result = {**op.result, 'duplicate_of': first.id}
     valid = [op for op in ops if op.result.get('valid')]
-    run.result = {**run.result, 'preview_complete': True, 'preview_summary': {
+    run.result = {**run.result, 'preview_source_complete': True, 'preview_complete': True, 'preview_summary': {
         'total_rows': len(ops), 'valid_rows': len(valid),
         'target_count': sum(not op.result.get('duplicate_of') for op in valid),
         'rejected_rows': len(ops) - len(valid), 'unchanged_rows': sum(op.result.get('unchanged', False) for op in valid)}}
@@ -209,24 +253,44 @@ def preview_metadata(db, run, remote, settings):
 
 
 def revalidate_preview_operation(db, run, op, remote):
+    from .stage_retry import tracked_reads
+    with tracked_reads(db, remote, op):
+        return _revalidate_preview_operation(db, run, op, remote)
+
+
+def _revalidate_preview_operation(db, run, op, remote):
     """Retry the frozen rejected row; never rerun SQL or replace its saved values."""
     from .executor import failed
     mapping, timezone = _metadata_config(run)
-    row = op.input_data['source_values']
+    row = _preview_row(op)
+    op.result = {**op.result, 'old_metadata_unconfirmed': False, 'requires_metadata_overwrite': False}
     try:
-        values = normalized_values(row, mapping['metadata'], timezone)
-        local = locate(db, run.instance_id, run.config_snapshot['dataset_ids'], row, mapping, remote)
+        frozen = op.input_data.get('values')
+        values = frozen if isinstance(frozen, dict) else normalized_values(row, mapping['metadata'], timezone)
+        if op.document_ref_id or op.dataset_id or op.document_id:
+            local = db.get(Document, op.document_ref_id) if op.document_ref_id else None
+            if (local is None or local.instance_id != run.instance_id
+                    or (local.dataset_id, local.document_id) != (op.dataset_id, op.document_id)
+                    or local.dataset_id not in run.config_snapshot['dataset_ids']):
+                raise AppError('TARGET_NOT_FOUND', '原预览文档关联已失效，不能按文件名替换目标')
+            current = remote.get_document(local.dataset_id, local.document_id)
+            if not current or current.get('document_id') != local.document_id:
+                raise AppError('TARGET_NOT_FOUND', '原预览文档已失效，不能按文件名替换目标')
+        else:
+            local = locate(db, run.instance_id, run.config_snapshot['dataset_ids'], row, mapping, remote)
         op.document_ref_id, op.dataset_id, op.document_id = local.id, local.dataset_id, local.document_id
         op.file_id = local.file_id
         op.input_data = {**op.input_data, 'values': values}
+        op.result = {**op.result, 'old_metadata_unconfirmed': True, 'requires_metadata_overwrite': False}
         old, verified = remote.read_metadata(local.dataset_id, local.document_id)
         safe_old_metadata(old, verified)
+        op.result = {**op.result, 'old_metadata_unconfirmed': False}
         siblings = list(db.scalars(select(Operation).where(Operation.run_id == run.id,
             Operation.step == 'metadata', Operation.document_ref_id == local.id, Operation.id != op.id)))
         siblings = [item for item in siblings if not item.result.get('superseded_by')]
         if any('values' in item.input_data and not metadata_equal(values, item.input_data['values']) for item in siblings):
             raise AppError('DUPLICATE_TARGET_CONFLICT', '同批多个源行指向同一目标且有效内容冲突')
-        op.result = {**op.result, 'valid': True, 'metadata_read_verified': True,
+        op.result = {**op.result, 'valid': True, 'metadata_read_verified': True, 'old_metadata_unconfirmed': False,
                      'target': {'dataset_id': local.dataset_id, 'document_id': local.document_id}}
         if siblings:
             owner = next((item for item in siblings if not item.result.get('duplicate_of')), siblings[0])
@@ -234,6 +298,8 @@ def revalidate_preview_operation(db, run, op, remote):
         return True
     except Exception as error:
         failed(op, error)
+        if getattr(error, 'code', None) == 'UNSAFE_OLD_METADATA':
+            op.result = {**op.result, 'requires_metadata_overwrite': True, 'old_metadata_unconfirmed': False}
         return False
 
 
@@ -271,11 +337,51 @@ def resolve_duplicates(db, run, owner):
     if owner.status != 'SUCCEEDED':
         return
     for duplicate in db.scalars(select(Operation).where(Operation.run_id == run.id, Operation.step == 'metadata')):
-        if duplicate.result.get('duplicate_of') == owner.id and duplicate.status in {'PENDING', 'UNKNOWN'}:
+        if duplicate.result.get('duplicate_of') == owner.id and duplicate.status in {'PENDING', 'UNKNOWN', 'FAILED'}:
             succeeded(duplicate, {'skipped': True, 'reason': 'DUPLICATE_IDENTICAL_TARGET', 'reconciled': True})
 
 
+def first_write_proven(db, op):
+    """Only this run's confirmed upload and exact convert receipt establish newness."""
+    run, file = db.get(Run, op.run_id), db.get(File, op.file_id) if op.file_id else None
+    local = db.get(Document, op.document_ref_id) if op.document_ref_id else None
+    if (run is None or file is None or local is None or file.instance_id != run.instance_id
+            or local.instance_id != run.instance_id or local.file_id != file.id
+            or (local.dataset_id, local.document_id) != (op.dataset_id, op.document_id)
+            or not file.remote_file_id):
+        return False
+    mappings = db.scalars(select(Operation).where(Operation.run_id == run.id, Operation.file_id == file.id,
+                                                Operation.step == 'map', Operation.document_ref_id.is_(None)))
+    for mapping in mappings:
+        proof = mapping.result or {}
+        if (mapping.sent_at is None or proof.get('preflight_associations_empty') is not True
+                or proof.get('convert_receipt_confirmed') is not True
+                or mapping.input_data.get('remote_file_id') != file.remote_file_id):
+            continue
+        for receipt in proof.get('creation_receipts', []):
+            if (not isinstance(receipt, dict) or receipt.get('remote_file_id') != file.remote_file_id
+                    or receipt.get('dataset_id') != local.dataset_id or receipt.get('document_id') != local.document_id
+                    or not isinstance(receipt.get('upload_operation_id'), str)):
+                continue
+            upload = db.get(Operation, receipt['upload_operation_id'])
+            if (upload is not None and upload.run_id == run.id and upload.file_id == file.id
+                    and upload.step == 'upload' and upload.status == 'SUCCEEDED' and upload.sent_at is not None
+                    and upload.result.get('file_id') == file.remote_file_id
+                    and not upload.result.get('skipped') and not upload.result.get('reconciled')):
+                return True
+    return False
+
+
 def update_operation(db, op, remote):
+    if (op.status != 'PENDING' or op.result.get('duplicate_of') or op.result.get('superseded_by')
+            or op.sent_at is not None or op.result.get('write_uncertain')):
+        return
+    from .stage_retry import tracked_reads
+    with tracked_reads(db, remote, op):
+        return _update_operation(db, op, remote)
+
+
+def _update_operation(db, op, remote):
     from .executor import check_guard, failed, succeeded
     from .automation import retry_allows, settle_previous_writes, write_intent
     if op.status != 'PENDING' or op.result.get('duplicate_of') or not retry_allows(db, op):
@@ -308,6 +414,8 @@ def update_operation(db, op, remote):
         db.commit()
         try:
             check_guard(db)
+            from .metadata_isolation import assert_metadata_target_available
+            assert_metadata_target_available(db, local.instance_id, local.dataset_id, local.document_id)
             from .models import Run
             try:
                 if not force:
@@ -319,15 +427,27 @@ def update_operation(db, op, remote):
                 db.commit()
             if not force and local.metadata_source == op.input_data.get('metadata_source') and version_is_older(op.input_data.get('source_version'), local.metadata_version):
                 raise AppError('STALE_SOURCE_VERSION', '较旧源版本不能覆盖同源已同步的新版本', 409)
-            document = remote.get_document(local.dataset_id, local.document_id)
+            new_document = first_write_proven(db, op) if not force else False
+            op.result = {**op.result, 'requires_metadata_overwrite': False, 'old_metadata_unconfirmed': False}
+            try:
+                document = remote.get_document(local.dataset_id, local.document_id)
+            except Exception as error:
+                if (not force and not new_document and not getattr(error, 'request_rejected', False)
+                        and getattr(error, 'code', None) not in {'TARGET_NOT_FOUND', 'INVALID_DOCUMENT_ID'}):
+                    op.result = {**op.result, 'old_metadata_unconfirmed': True, 'metadata_read_verified': False}
+                raise
             if not document or document.get('document_id') != local.document_id:
                 raise AppError('TARGET_NOT_FOUND', '确认后文档目标已失效')
             values = {key: value for key, value in op.input_data['values'].items()
                       if value is not None and not (isinstance(value, str) and not value.strip())}
-            safe_old_metadata(values, True)
+            try:
+                safe_old_metadata(values, True)
+            except AppError:
+                raise AppError('INVALID_METADATA', '本次冻结映射含不能保真写入的元数据值') from None
             if force:
                 op.input_data = {**op.input_data, 'merged_metadata': values}
                 op.result = {**op.result, 'mode': 'force_metadata_overwrite', 'metadata_read_verified': False,
+                             'metadata_mode': 'force_metadata_overwrite', 'old_metadata_unconfirmed': False,
                              'requires_metadata_overwrite': False}
                 with write_intent(db, remote, [op]):
                     remote.overwrite_metadata(local.dataset_id, local.document_id, values)
@@ -338,8 +458,40 @@ def update_operation(db, op, remote):
                 succeeded(op, {'force_readback_verified': True, 'verified': True})
                 db.commit()
                 return
-            old, verified = remote.read_metadata(local.dataset_id, local.document_id)
-            safe_old_metadata(old, verified)
+            try:
+                raw = document.get('_raw')
+                if isinstance(raw, dict):
+                    old = raw.get('meta_fields')
+                    verified = 'meta_fields' in raw and (old is None or isinstance(old, dict))
+                    old = {} if old is None or not isinstance(old, dict) else old
+                else:
+                    old, verified = remote.read_metadata(local.dataset_id, local.document_id)
+            except Exception:
+                if not new_document:
+                    op.result = {**op.result, 'old_metadata_unconfirmed': True, 'metadata_read_verified': False}
+                    raise
+                old, verified = {}, False
+            op.result = {**op.result, 'metadata_read_verified': verified}
+            if not verified and not new_document:
+                op.result = {**op.result, 'old_metadata_unconfirmed': True}
+                raise AppError('METADATA_UNVERIFIED', '旧值未能确认，等待自动读取重试')
+            if verified:
+                safe_old_metadata(old, True)
+            initial = not old and (verified or new_document)
+            if initial:
+                op.input_data = {**op.input_data, 'merged_metadata': values}
+                op.result = {**op.result, 'metadata_mode': 'initial', 'initial_write_proven': new_document,
+                             'old_metadata_state': 'empty' if verified else 'unconfirmed'}
+                if not values and not verified:
+                    raise AppError('INVALID_METADATA', '首次元数据写入没有有效映射值，不能确认元数据完成')
+                if values:
+                    with write_intent(db, remote, [op]):
+                        remote.initialize_metadata(local.dataset_id, local.document_id, values)
+                mark_metadata_success(db, op)
+                succeeded(op, {'verified': True, 'skipped': not values})
+                db.commit()
+                return
+            op.result = {**op.result, 'metadata_mode': 'merge', 'old_metadata_state': 'nonempty'}
             merged = {**old, **values}
             op.input_data = {**op.input_data, 'merged_metadata': merged}
             if metadata_equal(merged, old):
@@ -355,15 +507,24 @@ def update_operation(db, op, remote):
                 succeeded(op, {'metadata_read_verified': True, 'verified': True})
         except Exception as error:
             failed(op, error, uncertain=op.sent_at is not None)
-            if not force and getattr(error, 'code', None) in {'METADATA_UNVERIFIED', 'UNSAFE_OLD_METADATA'}:
-                op.status = 'UNKNOWN'
-                op.result = {**op.result, 'requires_metadata_overwrite': True, 'metadata_read_verified': False}
+            if getattr(error, 'code', None) == 'METADATA_TARGET_ISOLATED':
+                op.result = {**op.result, 'requires_metadata_overwrite': False, 'old_metadata_unconfirmed': False}
+            if not force and op.result.get('metadata_mode') == 'initial' and op.sent_at is not None:
+                op.status = 'FAILED'
+                op.result = {**op.result, 'write_uncertain': bool(op.result.get('write_uncertain')),
+                             'requires_metadata_overwrite': False}
+            elif not force and getattr(error, 'code', None) == 'UNSAFE_OLD_METADATA':
+                op.status = 'FAILED'
+                op.result = {**op.result, 'requires_metadata_overwrite': True, 'old_metadata_unconfirmed': False}
+            elif not force and op.result.get('old_metadata_unconfirmed'):
+                op.status = 'FAILED'
+                op.result = {**op.result, 'requires_metadata_overwrite': False}
         db.commit()
 
 
 def confirm_metadata_preview(db, run):
     from .executor import check_guard, current_ops
-    ops = [op for op in current_ops(db, run) if op.step == 'metadata' and op.result.get('valid')
+    ops = [op for op in current_ops(db, run) if op.step == 'metadata' and not op.input_data.get('source_scan') and op.result.get('valid')
            and not op.result.get('duplicate_of') and op.document_ref_id]
     targets = [db.get(Document, op.document_ref_id) for op in ops]
     keys = [f'document:{item.instance_id}:{item.dataset_id}:{item.document_id}' for item in targets if item]
@@ -419,14 +580,14 @@ def _execute_metadata_owner(db, run, identifier, remote):
         recover_writes(db, run, remote, [op])
 
 
-def execute_metadata(db, run, remote, settings):
+def execute_metadata(db, run, remote, settings, finalize=True):
     from .executor import current_ops, finish_run, succeeded
-    ops = [op for op in current_ops(db, run) if op.step == 'metadata']
+    ops = [op for op in current_ops(db, run) if op.step == 'metadata' and not op.input_data.get('source_scan')]
     owners = [op.id for op in ops if not op.result.get('duplicate_of')]
     if parallel_items(db, run, settings, owners, _execute_metadata_owner) is None:
         for identifier in owners:
             _execute_metadata_owner(db, run, identifier, remote)
-    ops = [op for op in current_ops(db, run) if op.step == 'metadata']
+    ops = [op for op in current_ops(db, run) if op.step == 'metadata' and not op.input_data.get('source_scan')]
     for op in ops:
         if not op.result.get('duplicate_of'):
             resolve_duplicates(db, run, op)
@@ -439,7 +600,8 @@ def execute_metadata(db, run, remote, settings):
                 op.status, op.error = owner.status, owner.error
                 op.sent_at = owner.sent_at
             db.commit()
-    finish_run(db, run)
+    if finalize:
+        finish_run(db, run)
 
 
 def file_metadata_step(db, run, files, remote, settings):

@@ -233,6 +233,12 @@ def test_download_does_not_follow_parent_link_swapped_during_validation(client, 
     private = settings.data_dir / 'private'
     private.mkdir()
     (private / 'body-0').write_bytes(b'SECRET')
+    probe = settings.data_dir / 'link-capability-probe'
+    try:
+        probe.symlink_to(private, target_is_directory=True)
+        probe.unlink()
+    except OSError:
+        pytest.skip('directory symlinks unavailable')
     original = downloads.complete_local_file
     swapped = False
     def validate_then_swap(settings, item):

@@ -42,6 +42,9 @@ def retry_allows(db, op):
 def recover_writes(db, run, remote, ops=None, ignore_scope=False):
     """Read at most three times; a missing receipt never authorizes another write."""
     from .executor import current_ops, error_value, failed, reconcile_operation
+    from .stage_retry import managed
+    if managed(run):
+        return
     recovered = db.info.setdefault('recovered_write_ids', set())
     for op in list(ops if ops is not None else current_ops(db, run)):
         if op.result.get('duplicate_of') or op.result.get('requires_metadata_overwrite'):
@@ -75,14 +78,14 @@ def recover_writes(db, run, remote, ops=None, ignore_scope=False):
             op.result = {**op.result, 'write_uncertain': op.sent_at is not None,
                          'write_error': original, 'last_readback_error': last_error}
             if op.step == 'metadata':
-                op.status = 'UNKNOWN'
-                op.result = {**op.result, 'requires_metadata_overwrite': True}
+                op.result = {**op.result, 'requires_metadata_overwrite': False}
         db.commit()
 
 
 def settle_previous_writes(db, run, remote, step, file=None, document=None):
     """A terminal run does not release its unconfirmed remote write reservation."""
-    if not automatic(run):
+    from .stage_retry import managed
+    if not automatic(run) and not managed(run):
         return
     query = select(Operation).join(Run, Run.id == Operation.run_id).where(
         Run.instance_id == run.instance_id, Operation.run_id != run.id,
@@ -111,7 +114,8 @@ def settle_previous_writes(db, run, remote, step, file=None, document=None):
 
 
 def remote_folder_name(run, name):
-    if not automatic(run):
+    from .stage_retry import managed
+    if not automatic(run) and not managed(run):
         return name
     suffix = '__run_' + run.id
     return name.encode('utf-8')[:255 - len(suffix.encode('utf-8'))].decode('utf-8', errors='ignore') + suffix
@@ -137,6 +141,10 @@ def prepare_retry(db, run, remote):
     db.info['retry_scope'] = scope
     prepared = set(run.input_snapshot.get('retry_prepared_operation_ids', []))
     force_ids = set(run.input_snapshot.get('force_metadata_operation_ids', []))
+    from .stage_retry import managed, prepare_manual_retry
+    if managed(run):
+        prepare_manual_retry(db, run, remote, ops, scope, prepared, force_ids)
+        return
     for op in ops:
         if op.id in prepared or op.status == 'SUCCEEDED':
             continue

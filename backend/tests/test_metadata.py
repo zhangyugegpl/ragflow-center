@@ -20,6 +20,15 @@ class MetadataRemote(Remote):
         self.metadata[document] = dict(values)
         return {}
 
+    def initialize_metadata(self, dataset, document, values):
+        from app.core import AppError
+        self.update_metadata(dataset, document, values)
+        actual, verified = self.read_metadata(dataset, document)
+        if not verified or any(key not in actual or type(value) is not type(actual[key])
+                               or value != actual[key] for key, value in values.items()):
+            raise AppError('METADATA_READBACK_MISMATCH', 'Initial metadata was not confirmed')
+        return {'meta_fields': actual, 'verified': True, 'skipped': False}
+
 
 def preview_run(db, rows, mapping=None):
     if mapping is None:
@@ -135,7 +144,7 @@ def test_metadata_timeout_persists_intent_and_reconcile_is_read_only(store, monk
         remote.update_metadata = lost_response
         run.input_snapshot = {**run.input_snapshot, 'phase': 'execute'}; run.status = 'QUEUED'; db.commit()
         process_run(db, run, settings)
-        assert op.status == 'UNKNOWN' and not target.ready_to_parse
+        assert op.status == 'FAILED' and op.result['write_uncertain'] and not target.ready_to_parse
         reconcile = Run(kind='RECONCILE', instance_id='rf', input_snapshot={'operation_ids': [op.id], 'source_run_id': run.id})
         db.add(reconcile); db.commit()
         remote.update_metadata = lambda *_: pytest.fail('reconcile cannot write')
@@ -204,7 +213,7 @@ def test_reconcile_coalesced_timeout_resolves_all_duplicate_rows(store, monkeypa
         remote.update_metadata = lost_response
         run.input_snapshot = {**run.input_snapshot, 'phase': 'execute'}; run.status = 'QUEUED'; db.commit()
         process_run(db, run, settings)
-        assert run.status == 'NEEDS_REVIEW'
+        assert run.status == 'FAILED'
         reconcile = Run(kind='RECONCILE', instance_id='rf', input_snapshot={'operation_ids': [owner.id], 'source_run_id': run.id})
         db.add(reconcile); db.commit()
         process_run(db, reconcile, settings)

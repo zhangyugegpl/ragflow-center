@@ -1,4 +1,5 @@
 from copy import deepcopy
+import hashlib
 from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
@@ -61,9 +62,12 @@ def snapshot_value(value):
         return {key: snapshot_value(item) for key, item in value.items()}
     if isinstance(value, list):
         return [snapshot_value(item) for item in value]
-    if isinstance(value, str) and value.startswith(('http://', 'https://')):
-        url = urlsplit(value)
-        return urlunsplit((url.scheme, url.netloc.rsplit('@', 1)[-1], url.path, '', ''))
+    if isinstance(value, str) and value.lstrip().lower().startswith(('http://', 'https://')):
+        try:
+            url = urlsplit(value.lstrip())
+            return urlunsplit((url.scheme, url.netloc.rsplit('@', 1)[-1], url.path, '', ''))
+        except ValueError:
+            return '[无效 URL]'
     return value
 
 
@@ -110,6 +114,7 @@ def workflow_json(item):
         cursor = {key: value.get('value') if isinstance(value, dict) else str(value)
                   for key, value in cursor.items()}
     return public_value({**item.config, 'id': item.id, 'name': item.name, 'instance_id': item.instance_id,
+                         'stage_retry_limit': item.config.get('stage_retry_limit', 0),
                          'cursor': cursor, 'identity_locked': item.identity_locked,
                          'next_due_at': item.next_due_at, 'updated_at': item.updated_at})
 
@@ -141,6 +146,9 @@ def file_json(db, item):
 
 
 def retry_allowed(db, op, run):
+    from ..run_control import state
+    if state(db, run.id).get('deleted_at') or run.status == 'STOPPED':
+        return False
     if not run.workflow_id or run.kind not in {'WORKFLOW', 'IMPORT', 'METADATA'}:
         return False
     if run.status not in {'FAILED', 'PARTIAL_FAILED', 'NEEDS_REVIEW'}:
@@ -156,6 +164,9 @@ def retry_allowed(db, op, run):
 
 
 def metadata_overwrite_allowed(db, op, run):
+    from ..run_control import state
+    if state(db, run.id).get('deleted_at'):
+        return False
     if (not run.workflow_id or run.kind not in {'WORKFLOW', 'IMPORT', 'METADATA'}
             or run.status not in {'FAILED', 'PARTIAL_FAILED', 'NEEDS_REVIEW'}):
         return False
@@ -173,7 +184,7 @@ def metadata_overwrite_allowed(db, op, run):
 
 
 def _allowed_actions(db, op, run):
-    if op.step == '_request' or op.result.get('superseded_by'):
+    if op.step == '_request' or op.step == 'parse' or op.result.get('superseded_by'):
         return []
     if run.workflow_id:
         workflow = db.scalar(select(Workflow).where(Workflow.id == run.workflow_id).with_for_update()
@@ -184,7 +195,7 @@ def _allowed_actions(db, op, run):
         return ['retry'] if retry_allowed(db, op, run) else []
     if op.input_data.get('preview') and not op.result.get('valid'):
         return []
-    if op.status == 'UNKNOWN' or op.sent_at and op.status == 'FAILED' and op.step in {'upload', 'map', 'parse'}:
+    if op.status == 'UNKNOWN' or op.sent_at and op.status == 'FAILED' and op.step in {'upload', 'map'}:
         return ['reconcile']
     if op.status not in {'FAILED', 'PENDING'} or op.step == 'parse' or run.status in {'RECEIVING', 'AWAITING_CONFIRMATION', 'RUNNING', 'QUEUED'}:
         return []
@@ -205,6 +216,12 @@ def _allowed_actions(db, op, run):
 
 
 def allowed_actions(db, op, run):
+    from ..run_control import state
+    if state(db, run.id).get('deleted_at') or op.step == '_run_control' or op.result.get('superseded_by'):
+        return []
+    if run.status == 'STOPPED':
+        uncertain = op.status == 'UNKNOWN' or op.status == 'FAILED' and op.result.get('write_uncertain')
+        return ['reconcile'] if uncertain and op.sent_at and op.step in {'upload', 'map', 'metadata'} else []
     actions = _allowed_actions(db, op, run)
     if metadata_overwrite_allowed(db, op, run):
         actions.append('force_metadata_overwrite')
@@ -213,21 +230,42 @@ def allowed_actions(db, op, run):
 
 def operation_json(db, op):
     run = get(db, Run, op.run_id)
+    identity = None
+    if op.step == 'download' and op.file_id:
+        if '_source_identity' in op.input_data:
+            identity = op.input_data['_source_identity']
+        else:
+            from ..core import download_identity
+            file = db.get(File, op.file_id)
+            if file is not None:
+                candidate = download_identity(run, file)
+                version_matches = (op.input_data.get('source_version') is not None
+                                   and op.input_data['source_version'] == file.source_version)
+                url_matches = (file.source_url is not None and file.business_key ==
+                               'url:' + hashlib.sha256(file.source_url.encode()).hexdigest())
+                if candidate and (candidate['kind'] == 'primary_key' or version_matches or url_matches):
+                    identity = candidate
     return snapshot_value({key: getattr(op, key) for key in ['id', 'run_id', 'file_id', 'dataset_id', 'document_id',
         'step', 'status', 'attempt', 'sent_at', 'accepted_at', 'confirmed_at', 'error', 'result']} | {
+            'source_identity': identity,
             'allowed_actions': allowed_actions(db, op, run), 'retry_allowed': retry_allowed(db, op, run)})
 
 
 def run_json(db, run, detail=False):
+    from ..run_control import describe
     result = {key: getattr(run, key) for key in ['id', 'kind', 'instance_id', 'workflow_id', 'status', 'trigger',
         'current_step', 'created_at', 'started_at', 'finished_at', 'folder_id', 'error']}
     result['workflow_name'] = run.config_snapshot.get('name')
+    if db is not None:
+        result.update(describe(db, run))
     if detail:
         counts = dict(db.execute(select(Operation.status, func.count()).where(Operation.run_id == run.id,
                        CURRENT_BUSINESS_OPERATIONS).group_by(Operation.status)).all())
         result.update(config_snapshot=run.config_snapshot, input_snapshot=run.input_snapshot,
                       operation_counts={status: counts.get(status, 0) for status in ['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'UNKNOWN']},
                       preview_summary=run.result.get('preview_summary'), round_summary=run.result.get('round_summary'),
+                       stage_retry=run.result.get('stage_retry'), stage_retries=run.result.get('stage_retries'),
+                       retry_summary=run.result.get('retry_summary'),
                       incremental_window=run.input_snapshot.get('incremental_window'),
                       execution_mode=run.config_snapshot.get('execution_mode', 'manual'),
                       download_folder={key: value for key, value in run.result.get('download_folder', {}).items() if key != 'path'} or None)

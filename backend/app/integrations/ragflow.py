@@ -89,6 +89,7 @@ class Ragflow:
     def __init__(self, config, secrets, settings=None):
         self.base = base_url(config) + '/api/v1'
         self.key = secrets.get('api_key', '')
+        self.before_read = None
         self.before_write = None
         if not isinstance(self.key, str) or not self.key:
             raise AppError('CREDENTIAL_REQUIRED', '请配置 RAGFlow API Key')
@@ -105,13 +106,17 @@ class Ragflow:
 
     def _request(self, method, path, **kwargs):
         method = method.upper()
+        if method in {'GET', 'HEAD'} and self.before_read is not None:
+            self.before_read()
         if method not in {'GET', 'HEAD'} and self.before_write is not None:
             self.before_write()
         context = f'RAGFlow {method} {path}'
         try:
             response = self.client.request(method, self.base + path, headers={'Authorization': 'Bearer ' + self.key}, **kwargs)
             if not 200 <= response.status_code < 300:
-                raise AppError('RAGFLOW_HTTP_ERROR', f'{context} 返回 HTTP {response.status_code}', 502)
+                raise AppError('RAGFLOW_HTTP_ERROR', f'{context} 返回 HTTP {response.status_code}', 502,
+                               http_status=response.status_code, retry_after=response.headers.get('Retry-After'),
+                               request_rejected=400 <= response.status_code < 500, request_method=method)
             result = response.json()
         except httpx.TimeoutException:
             raise AppError('RAGFLOW_TIMEOUT', f'{context} 请求超时', 504) from None
@@ -121,7 +126,9 @@ class Ragflow:
             raise AppError('RAGFLOW_RESPONSE_INVALID', f'{context} 缺少有效业务 code', 502)
         if result['code'] != 0:
             reason = redact(str(result.get('message') or result.get('msg') or '远端未提供具体原因').replace(self.key, '[REDACTED]'))
-            raise AppError('RAGFLOW_BUSINESS_ERROR', f'{context} 失败（code={result["code"]}）：{reason}', 502)
+            raise AppError('RAGFLOW_BUSINESS_ERROR', f'{context} 失败（code={result["code"]}）：{reason}', 502,
+                           request_rejected=True, request_method=method,
+                           retryable=True if method == 'POST' and path.endswith('/chunks') else None)
         return result
 
     def test(self):
@@ -314,8 +321,14 @@ class Ragflow:
         if not set(dataset_ids) <= visible:
             raise AppError('INVALID_DATASET_IDS', '目标知识库不在所选实例可访问范围')
         data = self._request('POST', '/file/convert', json={'file_ids': [file_id], 'kb_ids': dataset_ids}).get('data')
-        if not isinstance(data, list) or any(not isinstance(item, dict) or item.get('file_id') != file_id or not item.get('document_id') for item in data):
+        if (not isinstance(data, list) or any(not isinstance(item, dict) or item.get('file_id') != file_id
+                or item.get('kb_id') not in dataset_ids or not isinstance(item.get('document_id'), str)
+                or not item['document_id'] for item in data)
+                or len({item['kb_id'] for item in data}) != len(data)
+                or len({item['document_id'] for item in data}) != len(data)):
             raise AppError('REMOTE_RESPONSE_INVALID', '首次映射响应不完整，须核对目标关联', 502)
+        for item in data:
+            _id(item['document_id'])
         return data
 
     def read_metadata(self, dataset_id, document_id):
@@ -339,6 +352,18 @@ class Ragflow:
         if not verified or not metadata_contains(actual, merged):
             raise AppError('METADATA_READBACK_MISMATCH', '强制覆盖后未能完整确认元数据，保留已发送状态等待核对', 502)
         return {'meta_fields': merged, 'verified': True, 'skipped': False}
+
+    def initialize_metadata(self, dataset_id, document_id, values):
+        """First write for a proven new or explicitly empty target; never read old values as a gate."""
+        intended = _merge_metadata({}, values)
+        if not intended:
+            raise AppError('INVALID_METADATA', '首次元数据写入需要至少一个有效映射值')
+        self._request('PUT', '/datasets/' + _id(dataset_id) + '/documents/' + _id(document_id),
+                      json={'meta_fields': intended})
+        actual, verified = self.read_metadata(dataset_id, document_id)
+        if not verified or not metadata_contains(actual, intended):
+            raise AppError('METADATA_READBACK_MISMATCH', '首次元数据写入结果未确认，保留已发送状态等待只读核对', 502)
+        return {'meta_fields': intended, 'verified': True, 'skipped': False}
 
     def update_metadata(self, dataset_id, document_id, values):
         old, verified = self.read_metadata(dataset_id, document_id)

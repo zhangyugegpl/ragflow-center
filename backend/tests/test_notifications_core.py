@@ -33,6 +33,15 @@ def deliveries(db):
     return list(db.scalars(select(NotificationDelivery).order_by(NotificationDelivery.created_at)))
 
 
+def test_channel_name_cannot_enable_everyone_reminder_in_fixed_test_message(context):
+    from app.notifications import queue_test_notification
+    db, _, channel, _ = context
+    channel.name = '<@all> 测试群'
+    row = queue_test_notification(db, channel)
+    assert '<@all>' not in row.content
+    assert '＜@all＞' in row.content
+
+
 def test_event_is_transactional_frozen_and_deduplicated_per_cycle(context):
     db, task, channel, run = context
     db.add_all([Operation(run_id=run.id, step='upload', status='SUCCEEDED'),
@@ -74,6 +83,30 @@ def test_child_anomaly_is_once_and_combines_with_status(context):
     db.flush()
     record_notifications(db, {run.id: {'operations_changed': True}}, None)
     assert len(deliveries(db)) == 1
+
+
+def test_stage_retry_defers_transient_anomaly_until_final_recovery_summary(context):
+    db, _, _, run = context
+    run.status = 'RUNNING'
+    run.config_snapshot = {**run.config_snapshot, 'stage_retry_limit': 2}
+    run.result = {'stage_retry': {'stage': 'upload', 'round': 1, 'limit': 2,
+                                'failed': 1, 'confirming': 0, 'manual_review': 0}}
+    old = Operation(run_id=run.id, step='upload', status='FAILED', error={'message': 'temporary'})
+    db.add(old); db.flush()
+    record_notifications(db, {run.id: {'operations_changed': True}}, None)
+    assert deliveries(db) == []
+    replacement = Operation(run_id=run.id, step='upload', status='SUCCEEDED')
+    db.add(replacement); db.flush()
+    old.result = {'superseded_by': replacement.id}
+    run.status = 'SUCCEEDED'
+    run.result = {**run.result, 'retry_summary': {'recovered': 1, 'exhausted': 0, 'manual_review': 0}}
+    db.flush()
+    record_notifications(db, {run.id: {'status_changed': True, 'operations_changed': True}}, None)
+    rows = deliveries(db)
+    assert len(rows) == 1 and rows[0].notification_cycle == 1
+    assert rows[0].snapshot['counts']['FAILED'] == 0
+    assert rows[0].snapshot['retry_summary'] == {'recovered': 1, 'exhausted': 0, 'manual_review': 0}
+    assert '自动恢复1' in rows[0].content and '重试耗尽0' in rows[0].content
 
 
 @pytest.mark.parametrize('mode,expected', [('submission', 1), ('final', 1), ('both', 2)])

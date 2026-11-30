@@ -112,6 +112,9 @@ def test_uncertain_session_blocks_after_bounded_reads_and_can_be_restarted(store
         for hours in range(1, 5):
             poll_sessions(db, settings, now() + timedelta(hours=hours))
             schedule_due(db, now() + timedelta(hours=hours))
+        if status == 'UNKNOWN':
+            assert sessions[0].status == 'COMPLETED' and remote.submissions == []
+            return
         assert sessions[0].status == 'BLOCKED'
         assert sessions[0].error and remote.submissions == []
         _, restarted = start_sessions(db, policy, ['a'], 'MANUAL')
@@ -170,24 +173,23 @@ def test_stop_between_batches_prevents_remaining_submissions(store, monkeypatch)
     pool.shutdown()
 
 
-def test_unready_unstarted_library_blocks_instead_of_polling_empty_rounds(store, monkeypatch):
+def test_unready_local_document_does_not_block_independent_remote_parse(store, monkeypatch):
     from app.models import Document
     from app.parsing import start_sessions
     settings, factory = store
-    bind_remote(monkeypatch, Remote(docs={'a': [doc('not-ready')]}))
+    remote = Remote(docs={'a': [doc('not-ready')]})
+    bind_remote(monkeypatch, remote)
     with factory() as db:
         db.add(Document(instance_id='rf', dataset_id='a', document_id='not-ready', ready_to_parse=False))
         policy = ParsePolicy(instance_id='rf', dataset_ids=['a'])
         db.add(policy); db.commit()
         run, sessions = start_sessions(db, policy, ['a']); db.commit()
         process_run(db, run, settings)
-        assert sessions[0].status == 'BLOCKED'
-        assert sessions[0].error['code'] == 'LOCAL_NOT_READY'
-        schedule_due(db, now() + timedelta(days=1))
-        assert len(list(db.scalars(select(Run).where(Run.kind == 'PARSE_ROUND')))) == 1
+        assert sessions[0].status == 'DRAINING' and sessions[0].error is None
+        assert remote.submissions == [('a', ['not-ready'])]
 
 
-def test_multiple_library_start_keeps_bad_library_out_of_good_round(store, monkeypatch):
+def test_unknown_unrelated_library_does_not_interrupt_good_library(store, monkeypatch):
     from app.parsing import start_sessions
     settings, factory = store
     remote = Remote(docs={'a': [doc('good')], 'b': [doc('unknown', 'b', 'UNKNOWN')]})
@@ -201,7 +203,8 @@ def test_multiple_library_start_keeps_bad_library_out_of_good_round(store, monke
         for run in rounds:
             process_run(db, run, settings)
         assert remote.submissions == [('a', ['good'])]
-        assert sessions[0].status == 'DRAINING' and sessions[1].error is not None
+        assert sessions[0].status == 'DRAINING' and sessions[1].status == 'COMPLETED'
+        assert sessions[1].error is None
 
 
 def test_running_session_keeps_original_limits_after_template_edit(store, monkeypatch):
@@ -223,10 +226,11 @@ def test_running_session_keeps_original_limits_after_template_edit(store, monkey
         assert second.config_snapshot['interval_minutes'] == 7
 
 
-def test_upstream_uncertainty_blocks_session_without_infinite_rounds(store, monkeypatch):
+def test_upstream_metadata_uncertainty_does_not_block_parse_session(store, monkeypatch):
     from app.parsing import start_sessions
     settings, factory = store
-    bind_remote(monkeypatch, Remote(docs={'a': [doc('waiting')]}))
+    remote = Remote(docs={'a': [doc('waiting')]})
+    bind_remote(monkeypatch, remote)
     with factory() as db:
         upstream = Run(kind='WORKFLOW', instance_id='rf', status='NEEDS_REVIEW')
         db.add(upstream); db.flush()
@@ -235,8 +239,8 @@ def test_upstream_uncertainty_blocks_session_without_infinite_rounds(store, monk
         db.add(policy); db.commit()
         run, sessions = start_sessions(db, policy, ['a']); db.commit()
         process_run(db, run, settings)
-        assert sessions[0].status == 'BLOCKED'
-        assert sessions[0].error['code'] == 'UPSTREAM_PENDING'
+        assert sessions[0].status == 'DRAINING' and sessions[0].error is None
+        assert remote.submissions == [('a', ['waiting'])]
 
 
 def test_new_generation_survives_old_empty_round_completion(store):
@@ -341,7 +345,7 @@ def test_stop_waits_for_inflight_batch_before_returning(store, monkeypatch):
         stopping.result(timeout=5)
 
 
-def test_blocked_unready_document_does_not_stop_tracking_accepted_neighbor(store, monkeypatch):
+def test_unready_local_document_is_submitted_and_tracked_with_ready_neighbor(store, monkeypatch):
     from app.models import Document
     from app.parsing import start_sessions
     from app.worker import observe_active_parse
@@ -354,7 +358,8 @@ def test_blocked_unready_document_does_not_stop_tracking_accepted_neighbor(store
         db.add(policy); db.commit()
         run, sessions = start_sessions(db, policy, ['a']); db.commit()
         process_run(db, run, settings)
-        assert sessions[0].status == 'BLOCKED'
+        assert sessions[0].status == 'DRAINING'
+        assert remote.submissions == [('a', ['ready', 'unready'])]
         accepted = db.scalar(select(Operation).where(Operation.step == 'parse', Operation.document_id == 'ready'))
         assert accepted.status == 'RUNNING'
         remote.docs['a'][0] = doc('ready', status='DONE')

@@ -7,21 +7,21 @@ import { allPages, formatBytes, formatTime } from '../src/utils.js';
 
 const source = (await readFile(new URL('../src/pages/RunsPage.vue', import.meta.url), 'utf8')).match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .+$/gm, '');
 const empty = { items: [], page: 1, total: 0, has_more: false };
-function page(t, respond = async () => empty, initial = {}) {
-  const requests = [], copied = [], errors = [], events = [];
+function page(t, respond = async () => empty, initial = {}, { confirm = async () => true } = {}) {
+  const requests = [], copied = [], errors = [], events = [], confirmations = [], timers = [];
   const props = reactive({ instanceId: '', connections: [], openRunId: '', importWorkflow: null, metadataWorkflow: null, ...initial });
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const address = new URL(url, 'http://runs.test');
-    const request = { path: address.pathname.replace('/ops/api/v1', ''), query: Object.fromEntries(address.searchParams), method: init.method };
+    const request = { path: address.pathname.replace('/ops/api/v1', ''), query: Object.fromEntries(address.searchParams), method: init.method, body: init.body && JSON.parse(init.body), headers: init.headers };
     requests.push(request);
     return new Response(JSON.stringify(await respond(request)), { status: 200, headers: { 'Content-Type': 'application/json' } });
   };
-  const bindings = { computed, reactive, ref, watch, api, allPages, formatBytes, formatTime, onUnmounted() {}, defineExpose() {}, defineProps: () => props, defineEmits: () => (...args) => events.push(args), notifyError: error => errors.push(error), ElMessage: { success() {} }, navigator: { clipboard: { writeText: async text => { copied.push(text); } } } };
+  const bindings = { computed, reactive, ref, watch, api, allPages, formatBytes, formatTime, onUnmounted() {}, setTimeout(callback) { timers.push(callback); return 1; }, clearTimeout() {}, defineExpose() {}, defineProps: () => props, defineEmits: () => (...args) => events.push(args), notifyError: error => errors.push(error), ElMessage: { success() {} }, ElMessageBox: { confirm: async (...args) => { confirmations.push(args); return confirm(...args); } }, navigator: { clipboard: { writeText: async text => { copied.push(text); } } } };
   const scope = effectScope();
   t.after(() => { scope.stop(); globalThis.fetch = previousFetch; });
-  const ui = scope.run(() => Function(...Object.keys(bindings), `${source}\nreturn { tab, runRows, fileRows, runFilters, fileFilters, pageSize, load, loadAllRows, loadWorkflows, importWorkflows, openImport, openMetadata, importVisible, metadataVisible, showFile, fileDetail, openRun, detailId, selectedImportWorkflow, ...(typeof loadWorkflowOptions === 'function' ? { loadWorkflowOptions, workflowOptions } : {}), ...(typeof runLabel === 'function' ? { runLabel } : {}), ...(typeof shortId === 'function' ? { shortId, copyRunId } : {}) }`)(...Object.values(bindings)));
-  return { ...ui, props, requests, copied, errors, events };
+  const ui = scope.run(() => Function(...Object.keys(bindings), `${source}\nreturn { tab, runRows, fileRows, runFilters, fileFilters, pageSize, load, loadAllRows, loadWorkflows, importWorkflows, openImport, openMetadata, importVisible, metadataVisible, showFile, fileDetail, openRun, detailId, showDetail, selectedImportWorkflow, runStates, ...(typeof controlRun === 'function' ? { controlRun, controlActions, runDeleted } : {}), ...(typeof loadWorkflowOptions === 'function' ? { loadWorkflowOptions, workflowOptions } : {}), ...(typeof runLabel === 'function' ? { runLabel } : {}), ...(typeof shortId === 'function' ? { shortId, copyRunId } : {}) }`)(...Object.values(bindings)));
+  return { ...ui, props, requests, copied, errors, events, confirmations, timers };
 }
 async function activate(ui, instance = 'instance_a') {
   ui.props.instanceId = instance;
@@ -29,6 +29,60 @@ async function activate(ui, instance = 'instance_a') {
   await ui.load();
   await ui.loadWorkflowOptions?.();
 }
+
+test('list controls send only server-advertised actions with idempotent writes', async t => {
+  const ui = page(t, async request => request.method === 'POST' ? { id: 'run/id', status: 'PAUSING', control_actions: [] } : empty);
+  await activate(ui); ui.requests.length = 0;
+  const row = { id: 'run/id', status: 'RUNNING', control_actions: ['pause', 'stop', 'unknown'] };
+  assert.deepEqual(ui.controlActions?.(row), ['pause', 'stop']);
+  await ui.controlRun?.(row, 'start'); assert.deepEqual(ui.requests, []);
+  await ui.controlRun?.(row, 'pause');
+  assert.equal(ui.requests[0]?.path, '/runs/run%2Fid/control');
+  assert.deepEqual(ui.requests[0]?.body, { action: 'pause' });
+  assert.ok(ui.requests[0]?.headers['Idempotency-Key']);
+  assert.equal(ui.confirmations.length, 0);
+});
+
+test('list stop and delete confirmations describe preserved data and successful delete closes its detail', async t => {
+  const ui = page(t, async request => request.method === 'DELETE' ? { id: 'run/id', status: 'DELETED', control_actions: [] } : request.method === 'POST' ? { id: 'run/id', status: 'STOPPING', control_actions: [] } : empty);
+  await activate(ui);
+  await ui.controlRun?.({ id: 'run/id', kind: 'PARSE_ROUND', control_actions: ['stop'] }, 'stop');
+  assert.match(ui.confirmations[0]?.[0] || '', /在途请求.*安全收尾/);
+  assert.match(ui.confirmations[0]?.[0] || '', /远端已受理.*解析.*继续/);
+  ui.openRun('run/id');
+  await ui.controlRun?.({ id: 'run/id', status: 'STOPPED', control_actions: ['delete'] }, 'delete');
+  assert.match(ui.confirmations[1]?.[0] || '', /隐藏.*保留.*文件.*元数据.*审计/);
+  assert.equal(ui.showDetail.value, false);
+  assert.equal(ui.requests.some(request => request.path === '/runs/run%2Fid' && request.method === 'DELETE' && !!request.headers['Idempotency-Key']), true);
+  ui.openRun('another'); const before = ui.requests.length;
+  await ui.runDeleted?.('another');
+  assert.equal(ui.showDetail.value, false);
+  assert.ok(ui.requests.slice(before).some(request => request.path === '/runs'));
+});
+
+test('list deletion cancellation and failure retain the open detail', async t => {
+  for (const cancel of [true, false]) {
+    const ui = page(t, async request => { if (request.method === 'DELETE') throw Object.assign(new Error('仍有未决请求'), { code: 'RUN_NOT_DELETABLE', status: 409 }); return empty; }, {}, { confirm: async () => { if (cancel) throw 'cancel'; } });
+    await activate(ui); ui.openRun('run/id'); ui.requests.length = 0;
+    await ui.controlRun?.({ id: 'run/id', control_actions: ['delete'] }, 'delete');
+    assert.equal(ui.confirmations.length, 1);
+    assert.equal(ui.showDetail.value, true);
+    assert.equal(ui.requests.some(request => request.method === 'DELETE'), !cancel);
+  }
+});
+
+test('list exposes deleted filtering and refreshes transitional controls without starting a paused run', async t => {
+  let status = 'PAUSING';
+  const ui = page(t, async request => request.path === '/runs' ? { ...empty, items: [{ id: 'run', status }], total: 1 } : empty);
+  await activate(ui);
+  for (const value of ['PAUSING', 'PAUSED', 'STOPPING', 'STOPPED', 'DELETED']) assert.ok(ui.runStates.includes(value));
+  assert.ok(ui.timers.length > 0);
+  status = 'PAUSED'; ui.timers.length = 0;
+  await ui.load(); assert.equal(ui.timers.length, 0);
+  ui.runFilters.status = 'DELETED'; await ui.load();
+  assert.equal(ui.requests.at(-1).query.status, 'DELETED');
+  assert.equal(ui.requests.every(request => request.method === 'GET'), true);
+});
 
 test('workflow names include every API page and outrank snapshot names while deleted and independent runs retain useful labels', async t => {
   const ui = page(t, async request => request.path === '/workflows' ? request.query.page === '1'

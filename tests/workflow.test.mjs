@@ -8,6 +8,14 @@ const sqlWorkflow = () => ({
   folder: { mode: 'existing', folder_id: 'folder-a' }, dataset_ids: ['kb-a'], schedule: { enabled: false, cron: '0 2 * * *', timezone: 'Asia/Shanghai' },
 })
 
+test('stage retries accept legacy omission and integer zero through five only', () => {
+  for (const stage_retry_limit of [0, 2, 5]) assert.deepEqual(validateWorkflow({ ...sqlWorkflow(), stage_retry_limit }), [])
+  assert.deepEqual(validateWorkflow(sqlWorkflow()), [])
+  for (const stage_retry_limit of [-1, 6, true, '2', 1.5, null, NaN]) {
+    assert.ok(validateWorkflow({ ...sqlWorkflow(), stage_retry_limit }).some(issue => issue.field === 'stage_retry_limit'))
+  }
+})
+
 test('fixed workflow order and SQL prerequisites are enforced', () => {
   assert.deepEqual(validateWorkflow(sqlWorkflow()), [])
   const value = sqlWorkflow()

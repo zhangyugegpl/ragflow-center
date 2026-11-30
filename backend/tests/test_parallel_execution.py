@@ -123,7 +123,7 @@ def test_unresolved_mapping_reservation_follows_remote_file_alias(store):
 
 
 @pytest.mark.parametrize('linked', [True, False])
-def test_parse_waits_for_document_update_and_rechecks_eligibility(store, linked):
+def test_parse_waits_for_document_lock_without_requiring_local_ready_flag(store, linked):
     from app.concurrency import resource_locks
     from app.executor import perform_round
     _, factory = store
@@ -156,7 +156,7 @@ def test_parse_waits_for_document_update_and_rechecks_eligibility(store, linked)
             db.commit()
         thread.join(4)
     assert finished.is_set() and not thread.is_alive()
-    assert not remote.submissions
+    assert remote.submissions == [('a', ['one'])]
 
 
 def test_lost_resource_lock_stops_write_guard_and_restores_outer_guard(store, monkeypatch):
@@ -188,7 +188,7 @@ def test_lost_resource_lock_stops_write_guard_and_restores_outer_guard(store, mo
         assert db.info['action_guard'] is outer
 
 
-def test_old_parse_ready_cannot_override_a_newer_failed_metadata_update(store):
+def test_parse_ready_no_longer_depends_on_newer_metadata_result(store):
     from app.executor import parse_ready_step
     _, factory = store
     with factory() as db:
@@ -204,10 +204,10 @@ def test_old_parse_ready_cannot_override_a_newer_failed_metadata_update(store):
                           status='FAILED', created_at=now())
         db.add_all([first, later]); db.commit()
         parse_ready_step(db, owner, [file], Remote())
-        assert not document.ready_to_parse
+        assert document.ready_to_parse
 
 
-def test_queued_metadata_attempt_time_controls_readiness_instead_of_creation_time(store):
+def test_queued_metadata_history_does_not_control_readiness(store):
     from app.executor import parse_ready_step
     _, factory = store
     with factory() as db:
@@ -223,10 +223,10 @@ def test_queued_metadata_attempt_time_controls_readiness_instead_of_creation_tim
             status='FAILED', created_at=now() - timedelta(minutes=5), result={'eligibility_revoked_at': now().isoformat()})
         db.add_all([success, failed_later]); db.commit()
         parse_ready_step(db, owner, [file], Remote())
-        assert not document.ready_to_parse
+        assert document.ready_to_parse
 
 
-def test_pending_metadata_prevents_parse_even_if_an_older_success_restored_flag(store):
+def test_pending_metadata_does_not_prevent_parse(store):
     from app.executor import perform_round
     _, factory = store
     remote = Remote(docs={'a': [doc('one')]})
@@ -238,10 +238,10 @@ def test_pending_metadata_prevents_parse_even_if_an_older_success_restored_flag(
         db.add(Operation(run_id=owner.id, document_ref_id=document.id, step='metadata', status='PENDING'))
         db.commit()
         perform_round(db, parser, remote)
-        assert not remote.submissions
+        assert remote.submissions == [('a', ['one'])]
 
 
-def test_failed_automatic_mapping_with_unresolved_write_blocks_unregistered_parse(store):
+def test_failed_mapping_does_not_block_unregistered_parse(store):
     from app.executor import perform_round
     _, factory = store
     remote = Remote(docs={'a': [doc('not-yet-associated')]})
@@ -252,8 +252,8 @@ def test_failed_automatic_mapping_with_unresolved_write_blocks_unregistered_pars
         db.add(Operation(run_id=writer.id, step='map', status='FAILED', sent_at=now(), result={'write_uncertain': True}))
         db.commit()
         perform_round(db, parser, remote)
-        assert not remote.submissions
-        assert parser.result['round_summary']['blocked_reason'] == 'UPSTREAM_PENDING'
+        assert remote.submissions == [('a', ['not-yet-associated'])]
+        assert parser.result['round_summary']['blocked_reason'] is None
 
 
 def test_association_binding_keeps_existing_history_document_attached(store):
@@ -271,7 +271,7 @@ def test_association_binding_keeps_existing_history_document_attached(store):
         assert not document.ready_to_parse
 
 
-def test_parse_reloads_document_created_while_waiting_for_its_lock(store):
+def test_parse_submits_document_created_while_waiting_for_its_lock(store):
     from app.concurrency import resource_locks
     from app.executor import perform_round
     _, factory = store
@@ -297,6 +297,46 @@ def test_parse_reloads_document_created_while_waiting_for_its_lock(store):
             thread.start()
             assert listed.wait(3) and not finished.wait(0.2)
             db.add(Document(instance_id='rf', dataset_id='a', document_id='one', ready_to_parse=False))
+            db.commit()
+        thread.join(4)
+    assert finished.is_set() and not thread.is_alive()
+    assert remote.submissions == [('a', ['one'])]
+
+
+def test_parse_rechecks_active_operation_after_waiting_for_document_lock(store):
+    from app.concurrency import resource_locks
+    from app.executor import perform_round
+    _, factory = store
+    listed, finished = threading.Event(), threading.Event()
+    remote = Remote(docs={'a': [doc('one')]})
+    original = remote.iter_documents
+
+    def documents(dataset):
+        yield from original(dataset)
+        listed.set()
+
+    remote.iter_documents = documents
+    with factory() as db:
+        run = Run(kind='PARSE_ROUND', instance_id='rf', config_snapshot={'dataset_ids': ['a']})
+        db.add(run); db.commit()
+        run_id = run.id
+
+        def parse():
+            try:
+                with factory() as child:
+                    perform_round(child, child.get(Run, run_id), remote)
+            finally:
+                finished.set()
+
+        with resource_locks(db, ['document:rf:a:one']):
+            thread = threading.Thread(target=parse)
+            thread.start()
+            assert listed.wait(3) and not finished.wait(0.2)
+            owner = Run(kind='PARSE_ROUND', instance_id='rf', status='RUNNING')
+            local = Document(instance_id='rf', dataset_id='a', document_id='one')
+            db.add_all([owner, local]); db.flush()
+            db.add(Operation(run_id=owner.id, document_ref_id=local.id, dataset_id='a',
+                             document_id='one', step='parse', status='RUNNING'))
             db.commit()
         thread.join(4)
     assert finished.is_set() and not thread.is_alive()

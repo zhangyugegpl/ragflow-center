@@ -210,3 +210,90 @@ def test_csv_input_inherits_automatic_mode_from_saved_workflow(client):
     assert preview.status_code == 202, preview.text
     with client.app.state.session_factory() as db:
         assert db.get(Run, preview.json()['run_id']).config_snapshot['execution_mode'] == 'automatic'
+        assert db.get(Run, preview.json()['run_id']).config_snapshot['stage_retry_limit'] == 2
+
+
+def test_stage_retry_defaults_preserve_legacy_workflows_and_freeze_new_runs(client):
+    login(client)
+    workflow_id = import_workflow(client)
+    assert client.get(PREFIX + '/workflows/' + workflow_id).json()['stage_retry_limit'] == 2
+    with client.app.state.session_factory() as db:
+        workflow = db.get(Workflow, workflow_id)
+        workflow.config = {key: value for key, value in workflow.config.items() if key != 'stage_retry_limit'}
+        db.commit()
+    assert client.get(PREFIX + '/workflows/' + workflow_id).json()['stage_retry_limit'] == 0
+    assert client.patch(PREFIX + '/workflows/' + workflow_id, json={'name': 'legacy edited'}).status_code == 200
+    with client.app.state.session_factory() as db:
+        assert 'stage_retry_limit' not in db.get(Workflow, workflow_id).config
+    assert client.patch(PREFIX + '/workflows/' + workflow_id, json={'stage_retry_limit': 5}).status_code == 200
+    received = client.post(PREFIX + '/imports', json={'workflow_id': workflow_id, 'entries': [
+        {'relative_path': 'one.txt', 'size_bytes': 1, 'last_modified_ms': 1}]},
+        headers={'Idempotency-Key': 'stage-retry-import'})
+    assert received.status_code == 201, received.text
+    run_id = received.json()['run_id']
+    assert client.patch(PREFIX + '/workflows/' + workflow_id, json={'stage_retry_limit': 0}).status_code == 200
+    assert client.get(PREFIX + '/runs/' + run_id).json()['config_snapshot']['stage_retry_limit'] == 5
+
+
+@pytest.mark.parametrize('value', [-1, 6, True, '2', 1.5, None])
+def test_stage_retry_limit_rejects_invalid_patch_without_changes(client, value):
+    login(client)
+    workflow_id = import_workflow(client)
+    response = client.patch(PREFIX + '/workflows/' + workflow_id, json={'stage_retry_limit': value})
+    assert response.status_code == 422
+    assert client.get(PREFIX + '/workflows/' + workflow_id).json()['stage_retry_limit'] == 2
+
+
+def test_retry_limit_override_is_idempotent_and_keeps_frozen_config(client):
+    login(client)
+    run_id, identifiers, _, _ = failed_run(client)
+    body = {'operation_ids': identifiers, 'stage_retry_limit': 0}
+    first = client.post(PREFIX + f'/runs/{run_id}/retry', json=body,
+                        headers={'Idempotency-Key': 'retry-stage-limit'})
+    assert first.status_code == 202, first.text
+    assert client.post(PREFIX + f'/runs/{run_id}/retry', json=body,
+                       headers={'Idempotency-Key': 'retry-stage-limit'}).json() == first.json()
+    with client.app.state.session_factory() as db:
+        run = db.get(Run, run_id)
+        assert run.input_snapshot['stage_retry_limit'] == 0
+        assert run.config_snapshot['stage_retry_limit'] == 2
+        assert db.get(Workflow, run.workflow_id).config['stage_retry_limit'] == 2
+        assert run.notification_cycle == 2
+        run.status = 'PARTIAL_FAILED'
+        db.commit()
+    again = client.post(PREFIX + f'/runs/{run_id}/retry', json={'operation_ids': identifiers},
+                        headers={'Idempotency-Key': 'retry-with-frozen-limit'})
+    assert again.status_code == 202, again.text
+    with client.app.state.session_factory() as db:
+        run = db.get(Run, run_id)
+        assert 'stage_retry_limit' not in run.input_snapshot
+        assert run.config_snapshot['stage_retry_limit'] == 2
+
+
+@pytest.mark.parametrize('value', [-1, 6, True, '2', 1.5, None])
+def test_invalid_retry_override_cannot_queue_or_change_the_original_run(client, value):
+    login(client)
+    run_id, identifiers, _, _ = failed_run(client)
+    response = client.post(PREFIX + f'/runs/{run_id}/retry',
+        json={'operation_ids': identifiers, 'stage_retry_limit': value},
+        headers={'Idempotency-Key': 'invalid-retry-limit'})
+    assert response.status_code == 422, response.text
+    with client.app.state.session_factory() as db:
+        run = db.get(Run, run_id)
+        assert run.status == 'PARTIAL_FAILED' and run.notification_cycle == 1
+        assert 'stage_retry_limit' not in run.input_snapshot
+
+
+def test_run_detail_exposes_durable_stage_retry_progress_and_final_summary(client):
+    login(client)
+    run_id, _, _, _ = failed_run(client)
+    stage = {'stage': 'upload', 'round': 2, 'limit': 2, 'recovered': 3, 'failed': 1,
+             'confirming': 1, 'manual_review': 0, 'exhausted': False, 'next_attempt_at': None}
+    with client.app.state.session_factory() as db:
+        db.get(Run, run_id).result = {'stage_retry': stage, 'stage_retries': {'upload': stage},
+                                     'retry_summary': {'recovered': 3, 'exhausted': 1, 'manual_review': 0}}
+        db.commit()
+    detail = client.get(PREFIX + '/runs/' + run_id).json()
+    assert detail['stage_retry'] == stage
+    assert detail['stage_retries'] == {'upload': stage}
+    assert detail['retry_summary'] == {'recovered': 3, 'exhausted': 1, 'manual_review': 0}

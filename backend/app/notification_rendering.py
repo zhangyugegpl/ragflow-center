@@ -11,10 +11,10 @@ from .models import Connection, Operation, now
 
 STATUSES = {'RECEIVING': '接收中', 'AWAITING_CONFIRMATION': '待确认', 'QUEUED': '已排队',
     'RUNNING': '进行中', 'SUCCEEDED': '已完成', 'PARTIAL_FAILED': '部分失败', 'FAILED': '失败',
-    'NEEDS_REVIEW': '待核对', 'SKIPPED': '已跳过', 'PENDING': '待处理', 'UNKNOWN': '待核对'}
+    'NEEDS_REVIEW': '待核对', 'SKIPPED': '已跳过', 'STOPPED': '已停止', 'PENDING': '待处理', 'UNKNOWN': '待核对'}
 KINDS = {'WORKFLOW': '工作流', 'IMPORT': '导入', 'METADATA': '元数据', 'PARSE_ROUND': '解析轮次',
     'RECONCILE': '核对', 'ANALYSIS': '错误分析'}
-STEPS = {'download': '下载', 'upload': '上传', 'map': '首次映射', 'metadata': '元数据',
+STEPS = {'source_scan': '读取来源', 'download': '下载', 'upload': '上传', 'map': '首次映射', 'metadata': '元数据',
          'parse_ready': '解析候选就绪', 'parse': '解析', 'analyze': '错误分析', 'reconcile': '核对'}
 TRIGGERS = {'MANUAL': '手动触发', 'CRON': '定时触发', 'SCHEDULE': '定时触发',
             'POLL': '自动检查', 'WORKFLOW': '工作流触发'}
@@ -70,6 +70,9 @@ def snapshot_run(session, run, event_type, event_at=None):
         func.count().filter(Operation.accepted_at.is_not(None), Operation.status.in_(['PENDING', 'RUNNING', 'UNKNOWN'])),
         func.count().filter(Operation.accepted_at.is_(None), Operation.sent_at.is_(None)))
         .where(Operation.run_id == run.id, CURRENT_BUSINESS_OPERATIONS, Operation.step == 'parse')).one()
+    recovery = (run.result or {}).get('retry_summary')
+    retry_summary = {key: max(0, recovery.get(key, 0)) if type(recovery.get(key, 0)) is int else 0
+                     for key in ('recovered', 'exhausted', 'manual_review')} if isinstance(recovery, dict) else None
     return {'run_id': run.id, 'instance_id': run.instance_id, 'instance_name': (instance.name if instance else '未指定实例')[:200],
         'run_name': str(run.config_snapshot.get('name') or KINDS.get(run.kind, run.kind))[:200],
         'kind': run.kind, 'workflow_id': run.workflow_id, 'status': run.status, 'status_name': STATUSES.get(run.status, run.status),
@@ -79,7 +82,8 @@ def snapshot_run(session, run, event_type, event_at=None):
         'event_type': event_type, 'event_name': event_name, 'event_at': current.isoformat(),
         'started_at': display_time(run.started_at), 'finished_at': display_time(run.finished_at),
         'event_time': display_time(current), 'counts': counts, 'step_counts': steps, 'error': error,
-        'parse_accepted': accepted, 'parse_waiting': waiting, 'parse_unsubmitted': unsubmitted}
+        'parse_accepted': accepted, 'parse_waiting': waiting, 'parse_unsubmitted': unsubmitted,
+        'retry_summary': retry_summary}
 
 
 def validate_template(template):
@@ -104,26 +108,34 @@ def truncate_bytes(value, budget):
     return raw[:max(0, budget - len(suffix.encode()))].decode('utf-8', errors='ignore') + suffix
 
 
-def markdown_value(value):
+def markdown_value(value, *, plain=False):
     text = str(value or '').replace('<', '＜').replace('>', '＞')
-    for character in ('\\', '`', '*', '_', '[', ']', '(', ')'):
-        text = text.replace(character, '\\' + character)
+    if not plain:
+        for character in ('\\', '`', '*', '_', '[', ']', '(', ')'):
+            text = text.replace(character, '\\' + character)
     return text
 
 
 def render_notification(snapshot, template=None, base_url=''):
     template = template or DEFAULT_TEMPLATE
     validate_template(template)
+    mention_all = any('<@all>' in template.get(key, DEFAULT_TEMPLATE[key]) for key in ('title', 'body'))
+    limit = 2048 if mention_all else 4096
+    def display(value):
+        return markdown_value(value, plain=mention_all)
     counts = snapshot.get('counts') or dict.fromkeys(COUNT_STATUSES, 0)
     link = ''
     if base_url and snapshot.get('run_id'):
         parsed = urlsplit(base_url)
         base = urlunsplit((parsed.scheme, parsed.netloc, quote(parsed.path.rstrip('/'), safe='/%'), '', ''))
         link = base + '/#runs?' + urlencode({'run_id': snapshot['run_id'], 'instance_id': snapshot.get('instance_id') or ''})
-    values = {key: markdown_value(snapshot.get(key)) for key in VARIABLES}
-    values.update(status=markdown_value(snapshot.get('status_name', snapshot.get('status', ''))), event_at=snapshot.get('event_time', ''),
+    values = {key: display(snapshot.get(key)) for key in VARIABLES}
+    values.update(status=display(snapshot.get('status_name', snapshot.get('status', ''))), event_at=snapshot.get('event_time', ''),
                   link=link, **{key.lower(): str(counts.get(key, 0)) for key in COUNT_STATUSES})
+    recovery = snapshot.get('retry_summary') or {}
     def replace(value):
+        if mention_all:
+            value = value.replace('<@all>', '').strip()
         return TOKEN.sub(lambda match: values[match.group(1)], value)
     title = truncate_bytes(replace(template.get('title', DEFAULT_TEMPLATE['title'])), 500)
     # Identity and actual operation totals always precede optional template text.
@@ -131,27 +143,32 @@ def render_notification(snapshot, template=None, base_url=''):
             f'运行状态：{snapshot.get("status_name", snapshot.get("status", ""))}\n'
             f'子任务（操作项）：已完成{counts.get("SUCCEEDED", 0)}｜失败{counts.get("FAILED", 0)}｜进行中{counts.get("RUNNING", 0)}｜待处理{counts.get("PENDING", 0)}｜待核对{counts.get("UNKNOWN", 0)}\n'
             f'事件时间：{snapshot.get("event_time", "")}')
+    if snapshot.get('retry_summary') is not None:
+        core += f'\n阶段重试：自动恢复{recovery.get("recovered", 0)}｜重试耗尽{recovery.get("exhausted", 0)}｜需人工处理{recovery.get("manual_review", 0)}'
     if snapshot.get('notification_id'):
         core += '\n通知编号：' + snapshot['notification_id']
     if snapshot.get('event_type') == 'parse_submission':
         core += f'\n已提交{snapshot.get("parse_accepted", 0)}项，仍有{snapshot.get("parse_waiting", 0)}项等待远端结果'
     elif snapshot.get('event_type') == 'parse_final':
         core += f'\n本轮已受理{snapshot.get("parse_accepted", 0)}项，未提交{snapshot.get("parse_unsubmitted", 0)}项'
+    if mention_all:
+        # Preserve the explicit reminder even when optional text is truncated.
+        core = '<@all>\n' + core
     optional = [replace(template.get('body', DEFAULT_TEMPLATE['body']))]
     fields = template.get('fields', DEFAULT_TEMPLATE['fields'])
     if 'step_counts' in fields:
-        optional.extend(f'{markdown_value(STEPS.get(step, step))}：已完成{amounts.get("SUCCEEDED", 0)}｜失败{amounts.get("FAILED", 0)}｜待核对{amounts.get("UNKNOWN", 0)}'
+        optional.extend(f'{display(STEPS.get(step, step))}：已完成{amounts.get("SUCCEEDED", 0)}｜失败{amounts.get("FAILED", 0)}｜待核对{amounts.get("UNKNOWN", 0)}'
                         for step, amounts in snapshot.get('step_counts', {}).items())
     if 'error' in fields and snapshot.get('error'):
-        optional.append('错误摘要：' + markdown_value(snapshot['error']))
+        optional.append('错误摘要：' + display(snapshot['error']))
     if 'time' in fields:
         optional.append(f'开始：{snapshot.get("started_at", "—")}\n结束：{snapshot.get("finished_at", "—")}\n耗时：{snapshot.get("duration", "—")}')
     if 'link' in fields and link:
-        optional.append('[查看运行详情](' + link + ')')
+        optional.append('查看运行详情：' + link if mention_all else '[查看运行详情](' + link + ')')
     extra = '\n'.join(optional)
     content = core + ('\n' + extra if extra else '')
     warnings = []
-    if len(content.encode('utf-8')) > 4096:
+    if len(content.encode('utf-8')) > limit:
         warnings.append('可选消息内容过长，已截短')
-        content = core + '\n' + truncate_bytes(extra, 4096 - len(core.encode('utf-8')) - 1)
+        content = core + '\n' + truncate_bytes(extra, limit - len(core.encode('utf-8')) - 1)
     return {'title': title, 'content': content, 'warnings': warnings}

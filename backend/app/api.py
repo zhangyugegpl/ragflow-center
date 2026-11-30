@@ -13,7 +13,7 @@ from starlette.exceptions import HTTPException
 from .core import AppError, as_utc, public_value
 from .db import engine_for, init_db, session_factory
 from .models import File, Operator, Run, now
-from .settings import get_settings
+from .settings import get_settings, sql_length_override
 
 
 def error_json(code, message, fields=None):
@@ -98,6 +98,7 @@ def create_app(settings=None):
         receiving = False
         if not request.url.path.startswith('/ops/api/v1'):
             return await call_next(request)
+        sql_length_token = sql_length_override.set(settings.max_sql_length)
         try:
             write = request.method not in {'GET', 'HEAD', 'OPTIONS'}
             if (write or request.method == 'OPTIONS') and request.headers.get('Origin') not in settings.allowed_origins:
@@ -130,6 +131,7 @@ def create_app(settings=None):
         except AppError as exc:
             return JSONResponse(error_json(exc.code, exc.message, exc.fields), status_code=exc.status)
         finally:
+            sql_length_override.reset(sql_length_token)
             if receiving:
                 active_receives -= 1
 

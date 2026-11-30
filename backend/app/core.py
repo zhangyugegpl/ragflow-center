@@ -1,10 +1,12 @@
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 from copy import deepcopy
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
@@ -14,13 +16,43 @@ from .settings import get_settings
 
 
 class AppError(Exception):
-    def __init__(self, code, message, status=422, fields=None):
+    def __init__(self, code, message, status=422, fields=None, *, http_status=None,
+                 retry_after=None, request_rejected=False, request_method=None, retryable=None):
         self.code, self.message, self.status = code, message, status
         self.fields = fields or []
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+        self.retry_after = self._retry_delay(retry_after)
+        self.request_rejected = request_rejected is True
+        self.request_method = (request_method.upper() if isinstance(request_method, str)
+                               and re.fullmatch(r'[A-Za-z]{1,16}', request_method) else None)
+        self.retryable = retryable if type(retryable) is bool else None
         super().__init__(message)
+
+    @staticmethod
+    def _retry_delay(value):
+        try:
+            if isinstance(value, str):
+                value = value.strip()
+                if value.isascii() and value.isdecimal():
+                    value = int(value)
+                else:
+                    date = parsedate_to_datetime(value)
+                    if date.tzinfo is None:
+                        return None
+                    value = max(0, (date - datetime.now(timezone.utc)).total_seconds())
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                return value
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return None
 
 
 def workflow_file(db, original, workflow_id, instance_id):
+    # Serialize new reuse with local deletion and refresh any previously validated snapshot.
+    original = db.scalar(select(File).where(File.id == original.id).with_for_update()
+                         .execution_options(populate_existing=True))
+    if original is None or original.receive_status == 'DELETED':
+        raise AppError('LOCAL_FILE_INCOMPLETE', '本地副本已删除，请重新下载后选择文件', 409)
     if original.instance_id == instance_id:
         return original
     if not workflow_id or original.receive_status != 'RECEIVED' or not original.local_path:
@@ -40,6 +72,12 @@ def workflow_file(db, original, workflow_id, instance_id):
         db.add(clone)
         db.flush()
     return clone
+
+
+def download_identity(run, file):
+    key = run.config_snapshot.get('source', {}).get('mapping', {}).get('business_key')
+    value = file.business_key if key else file.source_url
+    return {'kind': 'primary_key' if key else 'url', 'value': str(value)} if value is not None else None
 
 
 def password_hash(password):
@@ -116,5 +154,5 @@ def connection_data(connection, settings=None):
 
 
 ACTIVE_RUNS = ('RECEIVING', 'AWAITING_CONFIRMATION', 'QUEUED', 'RUNNING', 'NEEDS_REVIEW')
-BUSINESS_OPERATIONS = Operation.step != '_request'
+BUSINESS_OPERATIONS = Operation.step.not_in(['_request', '_run_control'])
 CURRENT_BUSINESS_OPERATIONS = BUSINESS_OPERATIONS & Operation.result['superseded_by'].as_string().is_(None)

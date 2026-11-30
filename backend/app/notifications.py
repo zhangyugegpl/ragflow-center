@@ -9,12 +9,12 @@ from sqlalchemy import or_, select, text
 
 from .core import AppError, CURRENT_BUSINESS_OPERATIONS, as_utc, redact
 from .models import NotificationChannel, NotificationDelivery, NotificationTask, Operation, Run, new_id, now
-from .notification_rendering import (COUNT_STATUSES, DEFAULT_TEMPLATE, render_notification,
+from .notification_rendering import (COUNT_STATUSES, DEFAULT_TEMPLATE, markdown_value, render_notification,
                                      snapshot_run, validate_template)
 
 
 log = logging.getLogger(__name__)
-TERMINAL_RUNS = {'SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'NEEDS_REVIEW', 'SKIPPED'}
+TERMINAL_RUNS = {'SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'NEEDS_REVIEW', 'SKIPPED', 'STOPPED'}
 TERMINAL_DELIVERIES = {'SUCCEEDED', 'FAILED', 'UNKNOWN', 'CANCELLED'}
 
 
@@ -77,6 +77,10 @@ def record_notifications(session, changes, settings):
         run = runs.get(run_id)
         if run is None:
             continue
+        from .run_control import state
+        control = state(session, run.id)
+        if control.get('deleted_at') or control.get('state') in {'PAUSING', 'PAUSED', 'STOPPING'}:
+            continue
         matched = [task for task in tasks if task_matches(task, run)
             and task.enabled_since is not None and as_utc(task.enabled_since) <= current]
         if not matched:
@@ -92,13 +96,20 @@ def record_notifications(session, changes, settings):
             continue
         has_anomaly = None
         snap = None
+        retry_in_progress = (run.kind in {'WORKFLOW', 'IMPORT', 'METADATA'}
+            and run.status in {'QUEUED', 'RUNNING'}
+            and ('stage_retry_limit' in run.config_snapshot or 'stage_retry_limit' in run.input_snapshot))
+        if run.kind == 'PARSE_ROUND':
+            from .parsing import parse_retry_in_progress
+            retry_in_progress = parse_retry_in_progress(session, run)
         for task in interested:
             config = task.config or {}
             status_match = change.get('status_changed') and run.status in config.get('statuses', [])
             if config.get('child_anomalies') and has_anomaly is None:
                 has_anomaly = session.scalar(select(Operation.id).where(Operation.run_id == run.id,
                     CURRENT_BUSINESS_OPERATIONS, Operation.status.in_(['FAILED', 'UNKNOWN'])).limit(1)) is not None
-            anomaly = change.get('operations_changed') and config.get('child_anomalies') and has_anomaly
+            anomaly = (change.get('operations_changed') and config.get('child_anomalies')
+                       and has_anomaly and not retry_in_progress)
             previous = list(session.scalars(select(NotificationDelivery).where(NotificationDelivery.task_id == task.id,
                 NotificationDelivery.run_id == run.id, NotificationDelivery.notification_cycle == (run.notification_cycle or 1))))
             previous_anomaly = any('child_anomaly' in (item.snapshot or {}).get('reasons', []) for item in previous)
@@ -122,7 +133,7 @@ def record_notifications(session, changes, settings):
                             CURRENT_BUSINESS_OPERATIONS, Operation.step == 'parse', or_(
                                 Operation.accepted_at.is_not(None) & Operation.status.not_in(['SUCCEEDED', 'FAILED']),
                                 Operation.sent_at.is_not(None) & (Operation.status == 'UNKNOWN'))).limit(1))
-                        if unsettled is None:
+                        if unsettled is None and not retry_in_progress:
                             events.append('parse_final')
             if anomaly and not events:
                 events.append('child_anomaly')
@@ -171,7 +182,7 @@ def queue_test_notification(session, channel, settings=None):
                 'endpoint_fingerprint': channel.endpoint_fingerprint}
     delivery = NotificationDelivery(id=identifier, channel_id=channel.id, event_type='test', event_key=identifier,
         status='PENDING', channel_name=channel.name, title='通知渠道测试', snapshot=snapshot,
-        content=f'【通知渠道测试】\n渠道：{channel.name}\n这是一条显式测试消息。\n通知编号：{identifier}',
+        content=f'【通知渠道测试】\n渠道：{markdown_value(channel.name)}\n这是一条显式测试消息。\n通知编号：{identifier}',
         event_at=current, next_attempt_at=current)
     session.add(delivery)
     session.flush()

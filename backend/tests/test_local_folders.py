@@ -35,7 +35,8 @@ def test_download_folder_freezes_snapshot_name_start_time_and_retry_identity(cli
         item = File(id='body', instance_id=instance, original_name='report.txt', upload_name='report__unique.txt')
         db.add(item)
         db.flush()
-        assert download_relative(db, run, item, settings) == folder['path'] + '/report__unique.txt'
+        from app.integrations.downloads import stable_upload_name
+        assert download_relative(db, run, item, settings) == folder['path'] + '/' + stable_upload_name(item.original_name, item.id)
         db.commit()
         frozen = dict(folder)
         run.config_snapshot = {'name': 'renamed'}

@@ -70,7 +70,7 @@ def metadata_operation(db, authorized=False):
     return run, file, document, op
 
 
-def test_unverified_old_metadata_waits_for_manual_overwrite_without_put(store, overwrite_api):
+def test_unverified_old_metadata_waits_for_automatic_read_before_overwrite_decision(store, overwrite_api):
     from app.automation import recover_writes
     from app.executor import finish_run
     from app.metadata import update_operation
@@ -82,14 +82,15 @@ def test_unverified_old_metadata_waits_for_manual_overwrite_without_put(store, o
 
         update_operation(db, op, remote)
 
-        assert op.status == 'UNKNOWN', op.error
+        assert op.status == 'FAILED', op.error
         assert op.sent_at is None and state['puts'] == []
-        assert op.result['requires_metadata_overwrite'] is True
+        assert op.result['old_metadata_unconfirmed'] is True
+        assert not op.result.get('requires_metadata_overwrite')
         assert op.result['metadata_read_verified'] is False
         assert document.ready_to_parse is False
         reads = len(state['gets'])
         recover_writes(db, run, remote, [op])
-        assert op.status == 'UNKNOWN' and len(state['gets']) == reads
+        assert op.status == 'FAILED' and len(state['gets']) == reads
         finish_run(db, run)
         assert run.status == 'NEEDS_REVIEW'
 
@@ -173,7 +174,8 @@ def test_force_requires_both_strict_flags_from_server(store, overwrite_api, inpu
         update_operation(db, op, remote)
 
         assert state['puts'] == [] and op.sent_at is None
-        assert op.status == 'UNKNOWN' and op.result['requires_metadata_overwrite'] is True
+        assert op.status == 'FAILED' and op.result['old_metadata_unconfirmed'] is True
+        assert not op.result.get('requires_metadata_overwrite')
 
 
 def test_force_response_loss_recovers_by_readback_without_second_put(store, overwrite_api):
@@ -201,7 +203,7 @@ def test_force_response_loss_recovers_by_readback_without_second_put(store, over
         assert document.ready_to_parse is True
 
 
-def test_force_with_unverified_readback_returns_to_manual_review_without_replay(store, overwrite_api):
+def test_force_with_unverified_readback_fails_without_replay_or_a_new_cover_decision(store, overwrite_api):
     from app.automation import recover_writes
     from app.executor import finish_run
     from app.metadata import update_operation
@@ -216,22 +218,23 @@ def test_force_with_unverified_readback_returns_to_manual_review_without_replay(
         assert op.status == 'UNKNOWN' and op.sent_at is not None
         assert not op.result.get('requires_metadata_overwrite')
         recover_writes(db, run, remote, [op])
-        assert op.status == 'UNKNOWN' and op.result['requires_metadata_overwrite'] is True
+        assert op.status == 'FAILED' and op.result['write_uncertain'] is True
+        assert not op.result.get('requires_metadata_overwrite')
         assert op.result['automatic_readback_attempts'] == 3
         assert op.result['write_uncertain'] is True
         assert document.ready_to_parse is False
         reads = len(state['gets'])
-        db.info.pop('recovered_write_ids', None)
         recover_writes(db, run, remote, [op])
         update_operation(db, op, remote)
         assert len(state['gets']) == reads and state['puts'] == [SQL_VALUES]
         finish_run(db, run)
-        assert run.status == 'NEEDS_REVIEW'
+        assert run.status == 'FAILED'
 
         # Explicit retry can confirm the old write once the remote index becomes visible.
         from app.automation import prepare_retry
         state['readback_empty'] = False
         run.input_snapshot = {'retry_operation_ids': [op.id]}
+        db.info.pop('recovered_write_ids', None)  # The explicit request starts a new worker execution.
         prepare_retry(db, run, remote)
         finish_run(db, run)
         assert op.status == 'SUCCEEDED' and run.status == 'SUCCEEDED'

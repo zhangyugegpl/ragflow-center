@@ -91,7 +91,7 @@ export function createDemoApi() {
   data.documents.forEach(doc => metadata.set(docKey(doc), doc.document_id === 'doc_policy_09' ? { 历史标签: ['保留', '归档'] } : { 标题: doc.name.replace('.pdf', ''), 发文单位: '综合办公室', 来源系统: '公文归档系统', 有效: true }));
 
   function makeRun(kind, instanceId, workflowId = null, config = {}, input = {}, status = 'QUEUED') {
-    const run = { id: id('run'), kind, instance_id: instanceId, workflow_id: workflowId, status, trigger: 'MANUAL', current_step: null, created_at: now(), started_at: null, finished_at: null, folder_id: null, error: null, config_snapshot: publicSnapshot(config), input_snapshot: publicSnapshot(input), preview_summary: null, round_summary: null };
+    const run = { id: id('run'), kind, instance_id: instanceId, workflow_id: workflowId, status, control_state: null, deleted_at: null, trigger: 'MANUAL', current_step: null, created_at: now(), started_at: null, finished_at: null, folder_id: null, error: null, config_snapshot: publicSnapshot(config), input_snapshot: publicSnapshot(input), preview_summary: null, round_summary: null };
     if (kind === 'WORKFLOW' && config.source?.type === 'sql' && Object.hasOwn(config.source, 'time_parameter')) {
       let backfill = input.start_at_override;
       // shortcut: 演示只为上海和 UTC 补齐偏移，其他源时区保留输入，由真实后端解析。
@@ -102,15 +102,34 @@ export function createDemoApi() {
     run.notification_cycle = 1; runs.unshift(run); notifications.record(run); return run;
   }
   function makeOp(run, fields = {}) {
-    const operation = { id: id('op'), run_id: run.id, file_id: null, dataset_id: null, document_id: null, step: 'upload', status: 'PENDING', attempt: 1, sent_at: null, accepted_at: null, confirmed_at: null, error: null, result: null, allowed_actions: [], ...fields };
+    const operation = { id: id('op'), run_id: run.id, file_id: null, dataset_id: null, document_id: null, step: 'upload', status: 'PENDING', attempt: 1, sent_at: null, accepted_at: null, confirmed_at: null, error: null, result: null, allowed_actions: [], source_identity: null, ...fields };
+    if (operation.step === 'download' && operation.file_id && !operation.input_data?.source_scan && !Object.hasOwn(fields, 'source_identity')) {
+      const file = data.files.find(item => item.id === operation.file_id);
+      if (run.config_snapshot.source?.mapping?.business_key?.trim() && file?.business_key != null) operation.source_identity = { kind: 'primary_key', value: String(file.business_key) };
+      else if (file?.source_url) {
+        const url = new URL(file.source_url); url.username = ''; url.password = ''; url.search = ''; url.hash = '';
+        operation.source_identity = { kind: 'url', value: url.href };
+      }
+    }
     operations.push(operation); return operation;
   }
   function detail(run) {
-    const operation_counts = Object.fromEntries(['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'UNKNOWN'].map(status => [status, operations.filter(op => op.run_id === run.id && op.status === status).length]));
-    return { ...run, execution_mode: run.config_snapshot.execution_mode || 'manual', operation_counts };
+    const operation_counts = Object.fromEntries(['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'UNKNOWN'].map(status => [status, operations.filter(op => op.run_id === run.id && !op.superseded_by && !op.result?.superseded_by && op.step !== '_request' && op.status === status).length]));
+    return { ...run, status: run.deleted_at ? 'DELETED' : run.control_state || run.status, control_actions: controlActions(run), execution_mode: run.config_snapshot.execution_mode || 'manual', operation_counts };
+  }
+  function controlActions(run) {
+    if (run.deleted_at || ['PAUSING', 'STOPPING'].includes(run.control_state)) return [];
+    if (run.control_state === 'PAUSED') return ['start', 'stop'];
+    if (run.status === 'QUEUED') return ['pause', 'start', 'stop'];
+    if (run.status === 'RUNNING') return ['pause', 'stop'];
+    const uncertain = operations.some(op => op.run_id === run.id && !op.superseded_by && !op.result?.superseded_by && (op.status === 'UNKNOWN' || ['PENDING', 'RUNNING'].includes(op.status) && op.sent_at || op.result?.write_uncertain && !op.confirmed_at));
+    return !preventsDeletion(run) && !uncertain ? ['delete'] : [];
   }
   function retryAllowed(run, op) {
-    return !!run.workflow_id && ['WORKFLOW', 'IMPORT', 'METADATA'].includes(run.kind) && !isActiveRun(run.status) && !op.superseded_by && ['FAILED', 'UNKNOWN', 'PENDING'].includes(op.status);
+    return !run.deleted_at && !run.control_state && !!run.workflow_id && ['WORKFLOW', 'IMPORT', 'METADATA'].includes(run.kind) && !isActiveRun(run.status) && !op.superseded_by && ['FAILED', 'UNKNOWN', 'PENDING'].includes(op.status);
+  }
+  function stoppedReconcileAllowed(run, op) {
+    return !run.deleted_at && run.control_state === 'STOPPED' && !!op.sent_at && !op.superseded_by && !op.result?.superseded_by && op.step !== '_request' && ['UNKNOWN', 'FAILED', 'PENDING', 'RUNNING'].includes(op.status) && (op.status === 'UNKNOWN' || op.result?.write_uncertain === true);
   }
   function localFolder(file) {
     if (file.download_folder) return file.download_folder;
@@ -132,6 +151,10 @@ export function createDemoApi() {
   }
   function enqueue(run, complete) { run.status = 'QUEUED'; run.finished_at = null; jobs.set(run.id, complete); }
   function advance(run) {
+    if (run.deleted_at) return;
+    if (run.control_state === 'PAUSING') { run.control_state = 'PAUSED'; return; }
+    if (run.control_state === 'STOPPING') { run.control_state = 'STOPPED'; jobs.delete(run.id); finishRun(run, 'STOPPED'); return; }
+    if (run.control_state) return;
     if (!jobs.has(run.id)) return;
     if (run.status === 'QUEUED') { run.status = 'RUNNING'; run.started_at ||= now(); const window = incrementalInputs.get(run.id); if (window && !run.incremental_window) run.incremental_window = { ...window, end_at: run.started_at }; notifications.record(run); return; }
     if (run.status === 'RUNNING') { const complete = jobs.get(run.id); jobs.delete(run.id); complete(); }
@@ -148,6 +171,11 @@ export function createDemoApi() {
   const archived = makeRun('WORKFLOW', 'conn_ragflow_b', null, {}, {}, 'SUCCEEDED');
   Object.assign(archived, { id: 'run_archive_01', created_at: '2026-10-08T16:20:00+08:00', started_at: '2026-10-08T16:20:03+08:00', finished_at: '2026-10-08T16:24:40+08:00', folder_id: 'folder_archive' });
   makeOp(archived, { file_id: 'file_archive_01', step: 'map', status: 'SUCCEEDED', dataset_id: 'kb_archive', document_id: 'doc_archive_01', confirmed_at: archived.finished_at });
+  const stoppedReview = makeRun('WORKFLOW', 'conn_ragflow_a', null, { name: '已停止运行的未决结果核实', execution_mode: 'automatic', dataset_ids: ['kb_policy'] }, {}, 'STOPPED');
+  Object.assign(stoppedReview, { id: 'run_stopped_review_01', control_state: 'STOPPED', finished_at: now() });
+  makeOp(stoppedReview, { id: 'op_stopped_unknown', file_id: 'file_policy_01', dataset_id: 'kb_policy', document_id: 'doc_policy_01', step: 'upload', status: 'UNKNOWN', sent_at: now(), error: { code: 'WRITE_RESULT_UNCONFIRMED', message: '停止前已发送上传意图，结果仍待只读核实' } });
+  makeOp(stoppedReview, { id: 'op_stopped_write_uncertain', file_id: 'file_policy_01', dataset_id: 'kb_policy', document_id: 'doc_policy_01', step: 'metadata', status: 'FAILED', sent_at: now(), result: { write_uncertain: true }, error: { code: 'WRITE_RESULT_UNCONFIRMED', message: '停止前元数据写入结果尚未确认' } });
+  makeOp(stoppedReview, { id: 'op_stopped_succeeded', file_id: 'file_policy_01', step: 'download', status: 'SUCCEEDED', sent_at: now(), confirmed_at: now() });
 
   function validateConnection(value, existing) {
     required(value.name?.trim(), '请填写连接名称', 'name');
@@ -189,6 +217,14 @@ export function createDemoApi() {
     }
     run.folder_id = folder?.id || file.folder_id;
     if (workflow.steps.includes('upload')) {
+      if (!file.remote_file_id) {
+        const original = file.original_name.normalize('NFC').replace(/\\/g, '/').split('/').pop().replace(/[\x00-\x1f\x7f<>:"|?*]/g, '_').replace(/^[ .]+|[ .]+$/g, '') || 'file';
+        const dot = original.lastIndexOf('.'), stem = dot > 0 ? original.slice(0, dot) : original, suffix = dot > 0 ? original.slice(dot) : '';
+        const base = workflow.folder?.filename_unique ? `${stem}__${file.id}` : stem;
+        let name = base + suffix, count = 0;
+        while (data.remoteFiles[workflow.instance_id].some(remote => remote.folder_id === folder.id && remote.name === name)) name = `${base}(${++count})${suffix}`;
+        file.upload_name = name;
+      }
       file.folder_id = folder.id; file.remote_file_id ||= id('rf');
       if (!data.remoteFiles[workflow.instance_id].some(remote => remote.id === file.remote_file_id)) data.remoteFiles[workflow.instance_id].push({ id: file.remote_file_id, name: file.upload_name, size_bytes: file.size_bytes, associations: [], association_verified: true, folder_id: folder.id });
     }
@@ -340,7 +376,7 @@ export function createDemoApi() {
       }
     }
   }
-  const defaultPolicy = instanceId => ({ instance_id: instanceId, configured: false, dataset_ids: [], enabled: false, interval_minutes: 30, running_threshold: 20, round_limit: 60, next_due_at: null, last_run_id: null, sessions: [] });
+  const defaultPolicy = instanceId => ({ instance_id: instanceId, configured: false, dataset_ids: [], enabled: false, interval_minutes: 30, running_threshold: 20, round_limit: 60, parse_retry_limit: 2, next_due_at: null, last_run_id: null, sessions: [] });
   const activeSession = session => ['ACTIVE', 'DRAINING'].includes(session.status);
   function updateDue(policy) {
     policy.next_due_at = policy.sessions.filter(activeSession).map(session => session.next_due_at).filter(Boolean).sort()[0] || null;
@@ -348,8 +384,8 @@ export function createDemoApi() {
   }
   function settleParsing(session, visible) {
     const unstarted = visible.filter(doc => doc.parse_status === 'UNSTART');
-    session.status = unstarted.length ? unstarted.every(doc => doc.ready_to_parse === false) ? 'BLOCKED' : 'ACTIVE' : visible.some(doc => ['RUNNING', 'SCHEDULE'].includes(doc.parse_status)) ? 'DRAINING' : visible.some(doc => doc.parse_status === 'FAIL') ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED';
-    session.error = session.status === 'BLOCKED' ? { code: 'LOCAL_NOT_READY', message: '未开始文档尚未就绪，等待上游完成或手动重启' } : session.status === 'COMPLETED_WITH_ERRORS' ? { code: 'PARSE_FAILED', message: '知识库存在解析失败文档，请查看文档状态和最后轮次' } : null;
+    session.status = unstarted.length ? 'ACTIVE' : visible.some(doc => ['RUNNING', 'SCHEDULE'].includes(doc.parse_status)) ? 'DRAINING' : visible.some(doc => doc.parse_status === 'FAIL') ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED';
+    session.error = session.status === 'COMPLETED_WITH_ERRORS' ? { code: 'PARSE_FAILED', message: '知识库存在解析失败文档，请查看文档状态和最后轮次' } : null;
     if (!activeSession(session)) session.next_due_at = null;
   }
   function parseRound(policy, session) {
@@ -361,15 +397,13 @@ export function createDemoApi() {
       const selected = new Set(session.dataset_ids);
       const visible = data.documents.filter(doc => doc.instance_id === policy.instance_id && selected.has(doc.dataset_id));
       const scopedOperations = operations.filter(op => { const source = find(runs, op.run_id); return source.instance_id === policy.instance_id && (op.dataset_id ? selected.has(op.dataset_id) : source.config_snapshot.dataset_ids?.some(dataset => selected.has(dataset))); });
-      const upstream = scopedOperations.some(op => ['map', 'metadata'].includes(op.step) && ['PENDING', 'RUNNING', 'UNKNOWN'].includes(op.status) && op.sent_at);
-      const unknownOp = scopedOperations.some(op => op.step === 'parse' && op.status === 'UNKNOWN');
       const load_count = visible.filter(doc => ['RUNNING', 'SCHEDULE'].includes(doc.parse_status)).length;
-      const candidates = visible.filter(doc => doc.parse_status === 'UNSTART' && doc.ready_to_parse !== false && !scopedOperations.some(op => op.step === 'parse' && op.document_id === doc.document_id && op.dataset_id === doc.dataset_id && ['PENDING', 'RUNNING', 'UNKNOWN'].includes(op.status)));
-      const blocked_reason = upstream ? 'UPSTREAM_PENDING' : unknownOp ? 'UNKNOWN_OPERATION' : visible.some(doc => doc.parse_status === 'UNKNOWN') ? 'UNKNOWN_REMOTE_STATE' : load_count >= config.running_threshold ? 'THRESHOLD_REACHED' : !candidates.length ? 'NO_CANDIDATES' : null;
+      const candidates = visible.filter(doc => doc.parse_status === 'UNSTART' && !scopedOperations.some(op => op.step === 'parse' && op.document_id === doc.document_id && op.dataset_id === doc.dataset_id && ['PENDING', 'RUNNING', 'UNKNOWN'].includes(op.status)));
+      const blocked_reason = load_count >= config.running_threshold ? 'THRESHOLD_REACHED' : !candidates.length ? 'NO_CANDIDATES' : null;
       const chosen = blocked_reason ? [] : candidates.slice(0, config.round_limit);
-      run.round_summary = { load_count: blocked_reason === 'UNKNOWN_REMOTE_STATE' ? null : load_count, candidate_count: candidates.length, submitted_count: chosen.length, blocked_reason, observed_at: now() };
-      for (const doc of chosen) { makeOp(run, { dataset_id: doc.dataset_id, document_id: doc.document_id, step: 'parse', status: 'RUNNING', sent_at: now(), accepted_at: now(), result: { submitted: true, message: '远端已受理，等待最终解析状态' } }); Object.assign(doc, { parse_status: 'RUNNING', raw_parse_status: 'RUNNING', progress: 0, observed_at: now() }); parseReads.set(docKey(doc), 0); }
-      if (blocked_reason) run.error = { code: blocked_reason, message: { UPSTREAM_PENDING: '所选知识库映射或元数据正在执行或待核对', UNKNOWN_OPERATION: '所选知识库存在结果不明的解析提交，请先核对', UNKNOWN_REMOTE_STATE: '所选知识库远端存在未知状态，无法完整统计负载', THRESHOLD_REACHED: '所选知识库负载已达到触发阈值，本轮不新增提交', NO_CANDIDATES: '本次范围没有可提交的未解析文档' }[blocked_reason] };
+      run.round_summary = { load_count, candidate_count: candidates.length, submitted_count: chosen.length, blocked_reason, observed_at: now() };
+      for (const doc of chosen) { makeOp(run, { dataset_id: doc.dataset_id, document_id: doc.document_id, step: 'parse', status: 'RUNNING', sent_at: now(), accepted_at: now(), input_data: { parse_retry: { limit: config.parse_retry_limit, used: 0, root_operation_id: id('parse_root') } }, result: { submitted: true, message: '远端已受理，等待最终解析状态' } }); Object.assign(doc, { parse_status: 'RUNNING', raw_parse_status: 'RUNNING', progress: 0, observed_at: now() }); parseReads.set(docKey(doc), 0); }
+      if (blocked_reason) run.error = { code: blocked_reason, message: { THRESHOLD_REACHED: '所选知识库负载已达到触发阈值，本轮不新增提交', NO_CANDIDATES: '本次范围没有可提交的未解析文档' }[blocked_reason] };
       finishRun(run, blocked_reason ? 'SKIPPED' : 'SUCCEEDED');
       const blocked = blocked_reason && !['THRESHOLD_REACHED', 'NO_CANDIDATES'].includes(blocked_reason);
       if (blocked) { session.status = 'BLOCKED'; session.error = run.error; }
@@ -388,7 +422,7 @@ export function createDemoApi() {
       if (!session) {
         session = { id: id('parse_session'), dataset_ids: [datasetId], status: 'ACTIVE', next_due_at: null, last_run_id: null, error: null };
         policy.sessions.unshift(session);
-        parseSessionConfigs.set(session.id, { interval_minutes: policy.interval_minutes, running_threshold: policy.running_threshold, round_limit: policy.round_limit });
+        parseSessionConfigs.set(session.id, { interval_minutes: policy.interval_minutes, running_threshold: policy.running_threshold, round_limit: policy.round_limit, parse_retry_limit: policy.parse_retry_limit });
         data.documents.filter(doc => doc.instance_id === instanceId && doc.dataset_id === datasetId && ['RUNNING', 'SCHEDULE'].includes(doc.parse_status)).forEach(doc => { if (!parseReads.has(docKey(doc))) parseReads.set(docKey(doc), 0); });
         parseRound(policy, session);
       } else {
@@ -480,7 +514,7 @@ export function createDemoApi() {
           policies.delete(resourceId); return { id: resourceId, deleted: true };
         }
         if (method === 'GET') return refreshParsing(policy);
-        if (method === 'PUT') { scope(resourceId, body.dataset_ids); for (const key of ['interval_minutes', 'running_threshold', 'round_limit']) required(Number.isInteger(body[key]) && body[key] > 0 && body[key] <= (key === 'interval_minutes' ? 10080 : 1000), '策略参数须为部署限额内的正整数', key); required(typeof body.enabled === 'boolean', '启用参数必须为布尔值', 'enabled'); Object.assign(policy, { dataset_ids: [...body.dataset_ids], enabled: body.enabled, interval_minutes: body.interval_minutes, running_threshold: body.running_threshold, round_limit: body.round_limit, configured: true }); policies.set(resourceId, policy); return updateDue(policy); }
+        if (method === 'PUT') { scope(resourceId, body.dataset_ids); for (const key of ['interval_minutes', 'running_threshold', 'round_limit']) required(Number.isInteger(body[key]) && body[key] > 0 && body[key] <= (key === 'interval_minutes' ? 10080 : 1000), '策略参数须为部署限额内的正整数', key); const retry = body.parse_retry_limit ?? 2; required(Number.isInteger(retry) && retry >= 0 && retry <= 5, '解析自动重试次数须为 0～5', 'parse_retry_limit'); required(typeof body.enabled === 'boolean', '启用参数必须为布尔值', 'enabled'); Object.assign(policy, { dataset_ids: [...body.dataset_ids], enabled: body.enabled, interval_minutes: body.interval_minutes, running_threshold: body.running_threshold, round_limit: body.round_limit, parse_retry_limit: retry, configured: true }); policies.set(resourceId, policy); return updateDue(policy); }
         if (method === 'POST' && parts[3] === 'stop') {
           if (!policy.configured) fail('POLICY_NOT_CONFIGURED', '请先保存该实例解析策略', 409);
           for (const session of policy.sessions.filter(activeSession)) {
@@ -507,10 +541,10 @@ export function createDemoApi() {
     }
 
     if (resource === 'workflows') {
-      if (!resourceId && method === 'GET') return paginate(data.workflows.filter(workflow => !workflow.deleted_at && (!query.instance_id || workflow.instance_id === query.instance_id)), query);
-      if (!resourceId && method === 'POST') { validateSavedWorkflow(body); const workflow = { ...clone(body), execution_mode: 'automatic', id: id('wf'), next_due_at: body.schedule?.enabled ? '2026-10-10T02:00:00+08:00' : null, cursor: null, identity_locked: false, updated_at: now() }; data.workflows.push(workflow); return workflow; }
+      if (!resourceId && method === 'GET') return paginate(data.workflows.filter(workflow => !workflow.deleted_at && (!query.instance_id || workflow.instance_id === query.instance_id)).map(workflow => ({ ...workflow, stage_retry_limit: workflow.stage_retry_limit ?? 0 })), query);
+      if (!resourceId && method === 'POST') { validateSavedWorkflow(body); const workflow = { stage_retry_limit: 2, ...clone(body), execution_mode: 'automatic', id: id('wf'), next_due_at: body.schedule?.enabled ? '2026-10-10T02:00:00+08:00' : null, cursor: null, identity_locked: false, updated_at: now() }; data.workflows.push(workflow); return workflow; }
       const workflow = savedWorkflow(resourceId);
-      if (!action && method === 'GET') return workflow;
+      if (!action && method === 'GET') return { ...workflow, stage_retry_limit: workflow.stage_retry_limit ?? 0 };
       if (!action && method === 'DELETE') {
         if (runs.some(run => run.workflow_id === workflow.id && preventsDeletion(run))) fail('WORKFLOW_BUSY', '该工作流仍有活动或待核对运行，不能删除', 409);
         Object.assign(workflow, { deleted_at: now(), next_due_at: null, schedule: { ...workflow.schedule, enabled: false } });
@@ -542,7 +576,7 @@ export function createDemoApi() {
           const sourceUrl = 'https://files.internal.example/docs/new.pdf';
           const businessKey = workflow.source.mapping?.business_key?.trim() ? '9007199254741999' : `url_${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sourceUrl))), byte => byte.toString(16).padStart(2, '0')).join('')}`;
           let file = data.files.find(item => item.workflow_id === workflow.id && item.business_key === businessKey);
-          if (!file) { file = { id: id('file'), instance_id: workflow.instance_id, workflow_id: workflow.id, import_run_id: null, business_key: businessKey, relative_path: null, original_name: '新增政务服务办理规范.pdf', upload_name: '新增政务服务办理规范.pdf', size_bytes: 725321, receive_status: 'RECEIVED', folder_id: null, remote_file_id: null, step_results: [], documents: [] }; data.files.push(file); }
+          if (!file) { file = { id: id('file'), instance_id: workflow.instance_id, workflow_id: workflow.id, import_run_id: null, business_key: businessKey, source_url: sourceUrl, relative_path: null, original_name: '新增政务服务办理规范.pdf', upload_name: '新增政务服务办理规范.pdf', size_bytes: 725321, receive_status: 'RECEIVED', folder_id: null, remote_file_id: null, step_results: [], documents: [] }; data.files.push(file); }
           inputFiles = file.step_results.length && file.step_results.every(step => step.status === 'SUCCEEDED') ? [] : [file];
         }
         const run = makeRun('WORKFLOW', workflow.instance_id, workflow.id, workflow, body || {});
@@ -610,25 +644,48 @@ export function createDemoApi() {
     }
 
     if (resource === 'runs') {
-      if (!resourceId && method === 'GET') return paginate(runs.filter(run => ['instance_id', 'workflow_id', 'kind', 'status'].every(key => !query[key] || run[key] === query[key])).map(detail), query);
+      if (!resourceId && method === 'GET') {
+        runs.filter(run => ['PAUSING', 'STOPPING'].includes(run.control_state)).forEach(advance);
+        return paginate(runs.map(detail).filter(run => (query.status === 'DELETED' || !run.deleted_at) && ['instance_id', 'workflow_id', 'kind', 'status'].every(key => !query[key] || run[key] === query[key])), query);
+      }
       const run = find(runs, resourceId);
       if (!action && method === 'GET') { advance(run); return detail(run); }
+      if (!action && method === 'DELETE') {
+        if (run.deleted_at) return detail(run);
+        if (!controlActions(run).includes('delete')) fail('RUN_NOT_DELETABLE', '请先停止运行并核对未决远端结果，再删除记录', 409);
+        run.deleted_at = now(); return detail(run);
+      }
+      if (run.deleted_at && method !== 'GET') fail('RUN_CONTROL_NOT_ALLOWED', '已删除的运行仅保留只读审计', 409);
+      if (action === 'control' && method === 'POST') {
+        required(['pause', 'start', 'stop'].includes(body?.action), '请选择暂停、启动或停止动作', 'action');
+        if (!controlActions(run).includes(body.action)) fail('RUN_CONTROL_NOT_ALLOWED', '当前运行状态不允许此动作，请刷新后重试', 409);
+        if (body.action === 'start') run.control_state = null;
+        else run.control_state = body.action === 'pause' ? 'PAUSING' : 'STOPPING';
+        if (run.kind === 'PARSE_ROUND') {
+          const policy = policies.get(run.instance_id), parseSession = policy?.sessions.find(session => session.last_run_id === run.id);
+          if (parseSession) { parseSession.status = body.action === 'start' ? 'ACTIVE' : 'PAUSED'; parseSession.next_due_at = body.action === 'start' ? now() : null; updateDue(policy); }
+        }
+        return detail(run);
+      }
       if (action === 'operations' && method === 'GET') {
         observeParsing(data.documents.filter(doc => doc.instance_id === run.instance_id && operations.some(op => op.run_id === run.id && op.step === 'parse' && op.dataset_id === doc.dataset_id && op.document_id === doc.document_id)));
-        return paginate(operations.filter(op => op.run_id === run.id && ['step', 'status', 'file_id', 'document_id'].every(key => !query[key] || op[key] === query[key])).map(op => {
+        return paginate(operations.filter(op => op.run_id === run.id && (query.include_history || !op.superseded_by && !op.result?.superseded_by) && ['step', 'status', 'file_id', 'document_id'].every(key => !query[key] || op[key] === query[key])).map(op => {
           const retry_allowed = retryAllowed(run, op);
-          return { ...op, retry_allowed, allowed_actions: run.config_snapshot.execution_mode === 'automatic' ? (retry_allowed ? ['retry'] : []) : op.allowed_actions };
+          return { ...op, retry_allowed, allowed_actions: stoppedReconcileAllowed(run, op) ? ['reconcile'] : run.deleted_at || run.control_state ? [] : run.config_snapshot.execution_mode === 'automatic' ? (retry_allowed ? ['retry'] : []) : op.allowed_actions };
         }), query);
       }
       if (action === 'discard' && method === 'POST') { if (run.status === 'SKIPPED' && run.error?.code === 'INPUT_DISCARDED') return accepted(run); if (!['RECEIVING', 'AWAITING_CONFIRMATION'].includes(run.status) || operations.some(op => op.run_id === run.id && op.sent_at)) fail('RUN_NOT_DISCARDABLE', '仅尚未发送远端请求的目录输入或元数据预览允许放弃', 409); jobs.delete(run.id); run.error = { code: 'INPUT_DISCARDED', message: '运营人员放弃了尚未执行的输入，记录和已接收文件保留' }; finishRun(run, 'SKIPPED'); return accepted(run); }
       if (action === 'retry' && method === 'POST') {
-        if (isActiveRun(run.status)) fail('RUN_BUSY', '该运行仍在执行，不能重复启动', 409);
+        if (Object.hasOwn(body || {}, 'stage_retry_limit')) required(Number.isInteger(body.stage_retry_limit) && body.stage_retry_limit >= 0 && body.stage_retry_limit <= 5, '阶段自动重试次数须为 0 至 5 的整数', 'stage_retry_limit');
+        if (isActiveRun(run.status) || run.control_state) fail('RUN_BUSY', '该运行仍在执行或已受运行控制，不能重复启动', 409);
         required((body?.all_matching === true) !== (Array.isArray(body?.operation_ids) && body.operation_ids.length > 0), '请选择明确操作或当前筛选全部操作');
         const matching = operations.filter(op => op.run_id === run.id && retryAllowed(run, op));
         const selected = body.all_matching ? matching.filter(op => ['step', 'status', 'file_id', 'document_id'].every(key => !body.filters?.[key] || op[key] === body.filters[key])) : [...new Set(body.operation_ids)].map(operationId => matching.find(op => op.id === operationId) || fail('OPERATION_NOT_ALLOWED', '所选操作不属于当前可重试范围', 409));
         required(selected.length, '当前范围没有可重试操作'); busy(run.workflow_id);
+        delete run.input_snapshot.stage_retry_limit;
+        if (Object.hasOwn(body, 'stage_retry_limit')) run.input_snapshot.stage_retry_limit = body.stage_retry_limit;
         run.notification_cycle = (run.notification_cycle || 1) + 1;
-        const attempts = selected.map(original => { const attempt = makeOp(run, { file_id: original.file_id, dataset_id: original.dataset_id, document_id: original.document_id, step: original.step, attempt: original.attempt + 1, input_data: original.input_data }); original.superseded_by = attempt.id; original.allowed_actions = []; return attempt; });
+        const attempts = selected.map(original => { const attempt = makeOp(run, { file_id: original.file_id, dataset_id: original.dataset_id, document_id: original.document_id, step: original.step, attempt: original.attempt + 1, input_data: original.input_data, source_identity: clone(original.source_identity) }); original.superseded_by = attempt.id; original.allowed_actions = []; return attempt; });
         if (selected.some(op => op.input_data?.source_scan)) {
           const frozen = workflowInputs.get(run.id); workflowJob(run, frozen.workflow, frozen.inputFiles, attempts.find(op => op.input_data?.source_scan));
         } else enqueue(run, () => {
@@ -646,9 +703,10 @@ export function createDemoApi() {
         return accepted(run);
       }
       if (['resume', 'reconcile'].includes(action) && method === 'POST') {
+        if (run.control_state && !(run.control_state === 'STOPPED' && action === 'reconcile')) fail('RUN_CONTROL_NOT_ALLOWED', '请先按运行控制状态处理本轮任务', 409);
         required(Array.isArray(body?.operation_ids) && body.operation_ids.length > 0, '至少选择一个操作', 'operation_ids');
         const selected = [...new Set(body.operation_ids)].map(operationId => operations.find(op => op.run_id === run.id && op.id === operationId) || fail('NOT_FOUND', '操作不属于该运行', 404));
-        if (selected.some(op => !op.allowed_actions.includes(action))) fail('OPERATION_NOT_ALLOWED', action === 'resume' ? '所选操作不能安全恢复；不明结果必须先核对' : '所选操作不允许核对', 409);
+        if (selected.some(op => run.control_state === 'STOPPED' ? !stoppedReconcileAllowed(run, op) : !op.allowed_actions.includes(action))) fail('OPERATION_NOT_ALLOWED', action === 'resume' ? '所选操作不能安全恢复；不明结果必须先核对' : '所选操作不允许核对', 409);
         if (action === 'resume') {
           run.notification_cycle = (run.notification_cycle || 1) + 1;
           if (run.workflow_id) busy(run.workflow_id);
@@ -658,7 +716,7 @@ export function createDemoApi() {
             const attempt = makeOp(run, { step: 'download', attempt: original.attempt + 1, input_data: { source_scan: true } });
             workflowJob(run, frozen.workflow, frozen.inputFiles, attempt); return accepted(run);
           }
-          const attempts = selected.map(op => { op.allowed_actions = []; return makeOp(run, { file_id: op.file_id, dataset_id: op.dataset_id, document_id: op.document_id, step: op.step, attempt: op.attempt + 1 }); });
+          const attempts = selected.map(op => { op.allowed_actions = []; return makeOp(run, { file_id: op.file_id, dataset_id: op.dataset_id, document_id: op.document_id, step: op.step, attempt: op.attempt + 1, source_identity: clone(op.source_identity) }); });
           enqueue(run, () => {
             attempts.forEach(op => {
               completeOp(op, { message: '演示恢复已完成，保留原尝试结果' });
@@ -682,9 +740,9 @@ export function createDemoApi() {
       }
     }
     if (resource === 'downloads') {
-      const instanceId = query.instance_id || body?.instance_id;
+      const instanceId = method === 'DELETE' ? body?.instance_id : query.instance_id || body?.instance_id;
       instance(instanceId);
-      const downloaded = data.files.filter(file => file.instance_id === instanceId && !file.import_run_id && file.receive_status === 'RECEIVED' && file.step_results?.some(step => step.step === 'download' && step.status === 'SUCCEEDED'));
+      const downloaded = data.files.filter(file => file.instance_id === instanceId && !file.import_run_id && !file.local_deleted && file.receive_status === 'RECEIVED' && file.step_results?.some(step => step.step === 'download' && step.status === 'SUCCEEDED'));
       const batches = new Map();
       for (const file of downloaded) {
         const folder = localFolder(file), workflow = data.workflows.find(item => item.id === file.workflow_id);
@@ -695,6 +753,13 @@ export function createDemoApi() {
       if (resourceId === 'folders' && !action && method === 'GET') return paginate([...batches.values()].filter(batch => !query.name || batch.name.toLowerCase().includes(query.name.toLowerCase())).map(({ files, ...folder }) => folder), query);
       if (resourceId === 'folders') {
         const batch = find([...batches.values()], action);
+        if (!parts[3] && method === 'DELETE') {
+          required(body.all === true && body.file_ids === undefined || (body.all === undefined || body.all === false) && Array.isArray(body.file_ids) && body.file_ids.length > 0, '请选择整批或文件列表');
+          if (body.file_ids) required(body.file_ids.every(identifier => typeof identifier === 'string' && identifier.trim()) && new Set(body.file_ids).size === body.file_ids.length, '文件列表不能包含空值或重复文件', 'file_ids');
+          const selected = body.all === true ? batch.files : body.file_ids.map(identifier => find(batch.files, identifier));
+          for (const file of selected) Object.assign(find(data.files, file.id), { local_deleted: true, receive_status: 'DELETED' });
+          return { folder_id: batch.id, deleted_file_ids: selected.map(file => file.id), deleted_count: selected.length, deleted_bytes: selected.reduce((total, file) => total + file.size_bytes, 0), folder_deleted: selected.length === batch.file_count };
+        }
         if (parts[3] === 'files' && method === 'GET') return paginate(batch.files.filter(file => !query.name || file.original_name.toLowerCase().includes(query.name.toLowerCase())), query);
         if (parts[3] === 'archive' && method === 'POST') {
           required(body.all === true && body.file_ids === undefined || body.all !== true && Array.isArray(body.file_ids) && body.file_ids.length, '请选择整批或文件列表');
@@ -706,7 +771,7 @@ export function createDemoApi() {
       fail('DEMO_DOWNLOAD_UNAVAILABLE', '演示模式没有真实文件内容，请连接实际后端下载', 409);
     }
     if (resource === 'local-folders' && method === 'GET') {
-      const files = data.files.filter(file => file.receive_status === 'RECEIVED' && (!query.instance_id || file.instance_id === query.instance_id));
+      const files = data.files.filter(file => !file.local_deleted && file.receive_status === 'RECEIVED' && (!query.instance_id || file.instance_id === query.instance_id));
       const folders = new Map();
       for (const file of files) { const folder = localFolder(file); const existing = folders.get(folder.id); if (existing) existing.file_count++; else folders.set(folder.id, { ...folder, file_count: 1, created_at: file.created_at || '2026-10-09T08:00:00+08:00' }); }
       if (!resourceId) return paginate([...folders.values()], query);

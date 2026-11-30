@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, toRaw, watch } from 'vue'
 import SelectionTable from './SelectionTable.vue'
+import HelpTip from './HelpTip.vue'
 
 const props = defineProps({
   modelValue: { type: Object, default: () => ({}) }, mode: { type: String, default: 'download' },
@@ -55,6 +56,7 @@ defineExpose({ validate: () => {
 
 <template>
   <div class="field-mapping">
+    <div class="section-title">基础字段映射<HelpTip label="基础字段映射" :content="mode === 'metadata' ? '文档 ID、本地文件 ID、完整文件名至少配置一个。文件名须含扩展名且在所选范围唯一；无效 ID 不降级猜测名称。' : '业务主键留空时用文件 URL 识别同一文件；更新时间留空时由 SQL 自行控制查询范围，按文件标识去重。'" /></div>
     <div class="form-grid">
       <el-form-item v-for="field in basicFields" :key="field.key" :label="`${field.label} ← 源列`">
         <el-select :model-value="mode === 'metadata' ? modelValue.locator?.[field.key] : modelValue[field.key]" filterable allow-create default-first-option clearable :disabled="disabled || (lockBusinessKey && field.key === 'business_key') || (lockUpdatedAt && field.key === 'updated_at') || (lockFileUrl && field.key === 'file_url')" placeholder="选择或输入源列名" @update:model-value="updateBasic(field.key, $event)">
@@ -62,9 +64,7 @@ defineExpose({ validate: () => {
         </el-select>
       </el-form-item>
     </div>
-    <p v-if="mode === 'metadata'" class="hint">文档 ID、本地文件 ID、完整文件名至少配置一个。文件名须含扩展名且在所选范围唯一；无效 ID 不降级猜测名称。</p>
-    <p v-else class="hint">业务主键留空时用文件 URL 识别同一文件；更新时间留空时由 SQL 自行控制查询范围，按文件标识去重。</p>
-    <div class="mapping-title"><span class="section-title">元数据字段映射</span><el-button size="small" :disabled="disabled" @click="addRow">添加字段</el-button></div>
+    <div class="mapping-title"><span class="section-title">元数据字段映射<HelpTip label="元数据字段映射" content="只写入平铺标量；空值默认跳过，0 和 false 有效。旧字段由 RAGFlow 处理，可能保留或删除。" /></span><el-button size="small" :disabled="disabled" @click="addRow">添加字段</el-button></div>
     <SelectionTable v-if="metadataRows.length" v-model:selected="selectedMappings" :data="metadataRows" :disabled="disabled" paginate>
       <el-table-column label="元数据目标字段" min-width="180"><template #default="{ row }"><el-input v-model="row.field" aria-label="元数据目标字段" :disabled="disabled" placeholder="目标字段，如 标题" @input="updateMetadata" /></template></el-table-column>
       <el-table-column label="源列" min-width="180"><template #default="{ row }"><el-select v-model="row.column" aria-label="元数据源列" filterable allow-create default-first-option :disabled="disabled" placeholder="源列名" @change="updateMetadata"><el-option v-for="column in columnNames" :key="column" :label="column" :value="column" /></el-select></template></el-table-column>
@@ -73,7 +73,6 @@ defineExpose({ validate: () => {
     <el-button v-if="selectedMappings.length" :disabled="disabled" @click="removeSelected">删除所选 {{ selectedMappings.length }} 个字段</el-button>
     <p v-if="!metadataRows.length" class="hint">尚未映射元数据；启用元数据步骤时至少添加一行。</p>
     <el-alert v-for="error in errors" :key="error" :title="error" type="error" :closable="false" class="mapping-error" />
-    <p class="hint">只写入平铺标量；空值默认跳过，0 和 false 有效，未映射的旧字段保留。</p>
   </div>
 </template>
 

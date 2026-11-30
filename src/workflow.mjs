@@ -56,6 +56,7 @@ export function validateWorkflow(value) {
   const allowed = sourceSteps[source.type] || []
   if (!value.name?.trim()) add('name', '请填写工作流名称。')
   if (!value.instance_id) add('instance_id', '请选择目标 RAGFlow 实例。')
+  if (value.stage_retry_limit !== undefined && (!Number.isInteger(value.stage_retry_limit) || value.stage_retry_limit < 0 || value.stage_retry_limit > 5)) add('stage_retry_limit', '阶段自动重试次数须为 0 至 5 的整数。')
   if (!allowed.length) add('source.type', '请选择输入来源。')
   const indexes = selected.map(step => steps.findIndex(item => item.value === step))
   if (!selected.length || indexes.some((index, position) => index < 0 || (position > 0 && index <= indexes[position - 1])) || selected.some(step => !allowed.includes(step))) add('steps', '请选择当前来源支持的步骤，且保持固定依赖顺序。')

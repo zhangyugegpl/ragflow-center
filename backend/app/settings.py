@@ -1,4 +1,6 @@
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -7,6 +9,19 @@ from urllib.parse import urlsplit
 
 def _csv(name, default=''):
     return tuple(part.strip() for part in os.getenv(name, default).split(',') if part.strip())
+
+
+def _sql_length_env():
+    try:
+        raw = os.getenv('OPS_MAX_SQL_LENGTH', '100000').strip()
+        if not raw.isascii() or not raw.isdecimal():
+            raise ValueError()
+        value = int(raw)
+    except ValueError:
+        raise ValueError('OPS_MAX_SQL_LENGTH 必须为正整数') from None
+    if value <= 0:
+        raise ValueError('OPS_MAX_SQL_LENGTH 必须为正整数')
+    return value
 
 
 @dataclass
@@ -32,6 +47,7 @@ class Settings:
     allowed_download_networks: tuple = field(default_factory=lambda: _csv('OPS_DOWNLOAD_ALLOWED_NETWORKS'))
     download_total_timeout: int = field(default_factory=lambda: int(os.getenv('OPS_DOWNLOAD_TOTAL_TIMEOUT', '3600')))
     sql_timeout_seconds: int = field(default_factory=lambda: int(os.getenv('OPS_SQL_TIMEOUT_SECONDS', '60')))
+    max_sql_length: int = field(default_factory=_sql_length_env)
     gaussdb_sslmode: str = field(default_factory=lambda: os.getenv('OPS_GAUSSDB_SSLMODE', 'verify-full'))
     worker_tick_seconds: int = 3
     worker_concurrency: int = field(default_factory=lambda: int(os.getenv('OPS_WORKER_CONCURRENCY', '3')))
@@ -39,6 +55,8 @@ class Settings:
 
     def validate(self):
         from cryptography.fernet import Fernet
+        if type(self.max_sql_length) is not int or self.max_sql_length <= 0:
+            raise ValueError('OPS_MAX_SQL_LENGTH 必须为正整数')
         if not 1 <= self.worker_concurrency <= 4:
             raise ValueError('OPS_WORKER_CONCURRENCY 必须在 1 到 4 之间')
         if not 1 <= self.file_concurrency <= 8:
@@ -69,3 +87,21 @@ class Settings:
 @lru_cache
 def get_settings():
     return Settings()
+
+
+sql_length_override = ContextVar('sql_length_override', default=None)
+
+
+def get_sql_max_length():
+    maximum = sql_length_override.get()
+    return maximum if maximum is not None else get_settings().max_sql_length
+
+
+@contextmanager
+def sql_length_scope(settings=None):
+    token = sql_length_override.set(settings.max_sql_length) if settings is not None else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            sql_length_override.reset(token)

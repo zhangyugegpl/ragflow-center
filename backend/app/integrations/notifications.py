@@ -13,8 +13,10 @@ class _WebhookLogFilter(logging.Filter):
     def filter(self, record):
         # HTTPX logs the request URL at INFO, including a robot's credential.
         message = record.getMessage()
-        if 'qyapi.weixin.qq.com' in message:
-            record.msg = re.sub(r'(https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?)[^\s\"\']+', r'\1key=[REDACTED]', message)
+        redacted = re.sub(r'(https?://[^\s\"\']*?[?&])key=[^&#\s\"\']+',
+                          r'\1key=[REDACTED]', message, flags=re.IGNORECASE)
+        if redacted != message:
+            record.msg = redacted
             record.args = ()
         return True
 
@@ -24,17 +26,19 @@ logging.getLogger('httpx').addFilter(_WebhookLogFilter())
 
 def webhook_identity(value):
     try:
+        if not isinstance(value, str) or any(char.isspace() or ord(char) < 32 for char in value):
+            raise ValueError()
         parsed = urlsplit(value)
+        parsed.port
         pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
-        valid = (isinstance(value, str) and not any(char.isspace() or ord(char) < 32 for char in value)
-                 and parsed.scheme == 'https' and parsed.netloc == 'qyapi.weixin.qq.com'
-                 and parsed.path == '/cgi-bin/webhook/send' and not parsed.fragment
+        valid = (parsed.scheme in {'http', 'https'} and parsed.hostname is not None
+                 and parsed.username is None and parsed.password is None and not parsed.fragment
                  and len(pairs) == 1 and pairs[0][0] == 'key'
                  and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,512}', pairs[0][1])))
     except (ValueError, TypeError, AttributeError):
         valid = False
     if not valid:
-        raise AppError('INVALID_WEBHOOK', '企业微信 Webhook 必须为官方 HTTPS 地址并且仅含一个有效 key', 422)
+        raise AppError('INVALID_WEBHOOK', 'Webhook 必须为有效的 HTTP/HTTPS 地址并且仅含一个有效 key', 422)
     return hashlib.sha256(pairs[0][1].encode()).hexdigest()
 
 
@@ -49,11 +53,20 @@ def _wecom(channel, settings, content):
         timeout = channel.config.get('timeout_seconds', 10)
         if type(timeout) is not int or not 1 <= timeout <= 120:
             return _result('FAILED', error='通知渠道超时配置无效')
-        if not isinstance(content, str) or not content or len(content.encode('utf-8')) > 4096:
+        if not isinstance(content, str) or not content:
             return _result('FAILED', error='通知正文须为不超过4096 UTF-8字节的非空文本')
+        mention_all = '<@all>' in content
+        if mention_all:
+            content = content.replace('<@all>', '').strip() or '请关注本次通知。'
+        limit = 2048 if mention_all else 4096
+        if len(content.encode('utf-8')) > limit:
+            return _result('FAILED', error=f'通知正文须为不超过{limit} UTF-8字节的非空文本')
+        # Text's explicit mention parameter produces an actual everyone reminder.
+        message = ({'msgtype': 'text', 'text': {'content': content, 'mentioned_list': ['@all']}}
+                   if mention_all else {'msgtype': 'markdown', 'markdown': {'content': content}})
         with httpx.Client(trust_env=False, follow_redirects=False,
                           verify=tls_context(channel.config, settings), timeout=timeout) as client:
-            response = client.post(webhook, json={'msgtype': 'markdown', 'markdown': {'content': content}})
+            response = client.post(webhook, json=message)
     except httpx.TimeoutException:
         return _result('UNKNOWN', True, '企业微信响应超时，消息可能已送达，重试可能重复')
     except httpx.HTTPError:

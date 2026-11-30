@@ -39,6 +39,15 @@ def _changes(session):
 
 class NotificationSession(Session):
     def commit(self):
+        identifier = self.info.get('control_run_id')
+        run = self.get(Run, identifier) if identifier else None
+        if run is not None and run.status in {'SUCCEEDED', 'FAILED', 'PARTIAL_FAILED', 'NEEDS_REVIEW', 'SKIPPED'}:
+            from sqlalchemy import select
+            from .run_control import check
+            # Serialize accepted controls with final result/watermark publication.
+            with self.no_autoflush:
+                self.execute(select(Run.id).where(Run.id == identifier).with_for_update())
+                check(self)
         self.flush()
         changes = _changes(self)
         if changes:
@@ -74,7 +83,7 @@ def collect_notifications(session, flush_context, instances):
             if state.pending or history.has_changes():
                 previous = history.deleted[0] if history.deleted else None
                 session.info.setdefault('_notification_runs', {}).setdefault(item, previous)
-        elif isinstance(item, Operation) and item.step != '_request':
+        elif isinstance(item, Operation) and item.step not in {'_request', '_run_control'}:
             status = state.attrs.status.history
             result = state.attrs.result.history
             previous_status = status.deleted[0] if status.deleted else item.status

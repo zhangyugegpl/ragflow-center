@@ -13,7 +13,7 @@ function page(t, { request = async () => ({ configured: false, dataset_ids: [], 
   t.after(() => { cleanup.forEach(callback => callback()); scope.stop(); });
   const ui = scope.run(() => Function(...Object.keys(bindings), `${source}\nreturn { policy, selectAllPolicyDatasets, selectingDatasets, statuses, status, datasetId, loadDocs, savePolicy, loadPolicy, parseRound, runDialog, run, ...(typeof savedDatasetIds !== 'undefined' ? { savedDatasetIds } : {}), ...(typeof settingsDialog !== 'undefined' ? { settingsDialog } : {}), ...(typeof sessionState !== 'undefined' ? { sessionState } : {}), ...(typeof stopParsing === 'function' ? { stopParsing } : {}), ...(typeof removePolicy === 'function' ? { removePolicy } : {}) }`)(...Object.values(bindings)));
   props.instanceId = instanceId;
-  Object.assign(ui.policy, { configured: true, enabled: true, dataset_ids: ['kb'], last_run_id: 'old_run' });
+  Object.assign(ui.policy, { configured: true, enabled: true, dataset_ids: ['kb'], parse_retry_limit: 2, last_run_id: 'old_run' });
   return { ...ui, calls, errors, confirmations, timers };
 }
 
@@ -75,7 +75,7 @@ test('scheduled document badges render as queued work', async () => {
   const script = badge.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .+$/gm, '');
   const template = badge.match(/<template>([\s\S]*?)<\/template>/)[1];
   const component = {
-    props: { status: String },
+    props: { status: String, label: String },
     components: { ElTag },
     setup: props => Function('computed', 'defineProps', 'names', `${script}\nreturn { names, type }`)(computed, () => props, statusNames),
     render: compile(template),
@@ -83,6 +83,9 @@ test('scheduled document badges render as queued work', async () => {
   const html = await renderToString(createSSRApp(component, { status: 'SCHEDULE' }));
   assert.match(html, /el-tag--primary/);
   assert.match(html, /已排队|待调度/);
+
+  const customLabel = await renderToString(createSSRApp(component, { status: 'UNKNOWN', label: '结果确认中' }));
+  assert.match(customLabel, /结果确认中/);
 });
 
 test('saving the selected knowledge base scope retains the threshold and per-round limit', async t => {
@@ -91,7 +94,17 @@ test('saving the selected knowledge base scope retains the threshold and per-rou
   await ui.savePolicy();
   assert.deepEqual(ui.calls[0].options.body, {
     dataset_ids: ['new-kb'], enabled: true, interval_minutes: 30, running_threshold: 20, round_limit: 60,
+    parse_retry_limit: 2,
   });
+});
+
+test('saving the parse retry limit sends the configured zero-to-five value', async t => {
+  const ui = page(t);
+  ui.policy.dataset_ids = ['new-kb'];
+  ui.policy.parse_retry_limit = 0;
+  await ui.savePolicy();
+  assert.equal(ui.calls[0].options.body.parse_retry_limit, 0);
+  assert.equal(ui.policy.parse_retry_limit, 0);
 });
 
 test('active session refreshes stop in terminal state and preserve unsaved policy edits', async t => {

@@ -37,7 +37,7 @@ def _byte_prefix(value, limit):
     return value.encode('utf-8')[:limit].decode('utf-8', errors='ignore')
 
 
-def stable_upload_name(original_name, file_id):
+def stable_upload_name(original_name, file_id, *, unique=True):
     name = unicodedata.normalize('NFC', str(original_name).replace('\\', '/').rsplit('/', 1)[-1])
     name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', '_', name).strip(' .') or 'file'
     suffix = Path(name).suffix
@@ -46,7 +46,7 @@ def stable_upload_name(original_name, file_id):
     stem = name[:-len(suffix)] if suffix else name
     if _RESERVED.match(stem):
         stem = '_' + stem
-    marker = '__' + hashlib.sha256(str(file_id).encode()).hexdigest()[:20]
+    marker = '__' + hashlib.sha256(str(file_id).encode()).hexdigest()[:20] if unique else ''
     return _byte_prefix(stem, 255 - len((marker + suffix).encode('utf-8'))) + marker + suffix
 
 
@@ -111,7 +111,9 @@ def download_file(url, destination, settings=None):
                         url = urljoin(url, location)
                         continue
                     if response.status_code != 200:
-                        raise AppError('DOWNLOAD_HTTP_ERROR', f'文件服务返回 HTTP {response.status_code}', 502)
+                        raise AppError('DOWNLOAD_HTTP_ERROR', f'文件服务返回 HTTP {response.status_code}', 502,
+                                       http_status=response.status_code, retry_after=response.headers.get('Retry-After'),
+                                       request_rejected=400 <= response.status_code < 500, request_method='GET')
                     if response.headers.get('content-encoding', 'identity').lower() != 'identity':
                         raise AppError('DOWNLOAD_ENCODING_UNSUPPORTED', '文件服务返回了未请求的压缩传输', 502)
                     try:
@@ -124,7 +126,8 @@ def download_file(url, destination, settings=None):
                         raise AppError('DISK_FULL', '磁盘空间不足以保存文件', 507)
                     digest = hashlib.sha256()
                     size = 0
-                    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=destination.name + '.', suffix='.part', delete=False) as output:
+                    # Final names may already use the full 255-byte filename budget.
+                    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix='.download-', suffix='.part', delete=False) as output:
                         temporary = Path(output.name)
                         for chunk in response.iter_raw():
                             if time.monotonic() - started > settings.download_total_timeout:

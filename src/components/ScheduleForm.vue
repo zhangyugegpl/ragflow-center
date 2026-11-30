@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { cronForPreset, validateCron } from '../workflow.mjs'
+import HelpTip from './HelpTip.vue'
 const props = defineProps({ modelValue: { type: Object, default: () => ({ enabled: false, cron: '0 2 * * *', timezone: 'Asia/Shanghai' }) }, disabled: Boolean, disabledReason: { type: String, default: '' } })
 const emit = defineEmits(['update:modelValue', 'validation'])
 const preset = ref('custom')
@@ -35,11 +36,10 @@ defineExpose({ validate: () => error.value })
       <el-form-item v-if="preset === 'monthly'" label="每月日期"><el-input-number v-model="day" :disabled="disabled" :min="1" :max="31" @change="generate" /></el-form-item>
       <el-form-item label="调度时区"><el-input :model-value="modelValue.timezone" :disabled="disabled" placeholder="Asia/Shanghai" @update:model-value="update('timezone', $event)" /></el-form-item>
     </div>
-    <el-form-item label="五段 Cron" :error="error"><el-input :model-value="modelValue.cron" :disabled="disabled" class="code" placeholder="0 2 * * *" @update:model-value="update('cron', $event)" /></el-form-item>
-    <p class="hint">星期 0 为周日。每月不存在的日期不触发；停机错过不逐次补跑。同工作流不重叠，暂停只停止后续触发。</p>
+    <el-form-item :error="error"><template #label><span class="schedule-label">五段 Cron<HelpTip label="五段 Cron" content="星期 0 为周日。每月不存在的日期不触发；停机错过不逐次补跑。同工作流不重叠，暂停只停止后续触发。" /></span></template><el-input :model-value="modelValue.cron" :disabled="disabled" class="code" placeholder="0 2 * * *" @update:model-value="update('cron', $event)" /></el-form-item>
   </div>
 </template>
 
 <style scoped>
-.schedule-form :deep(.el-select),.schedule-form :deep(.el-time-select){width:100%}.schedule-form>.el-alert{margin-bottom:16px}
+.schedule-form :deep(.el-select),.schedule-form :deep(.el-time-select){width:100%}.schedule-form>.el-alert{margin-bottom:16px}.schedule-label{display:inline-flex;align-items:center}
 </style>

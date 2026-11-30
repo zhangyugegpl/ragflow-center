@@ -42,8 +42,8 @@ def mapping_api():
             assert json.loads(request.content) == {'file_ids': ['file'], 'kb_ids': ['kb']}
             target = next(row for row in state['files'] if row['id'] == 'file')
             target['kbs_info'] = [{'kb_id': 'kb', 'document_id': 'doc'}]
-            return httpx.Response(200, json={'code': 0, 'data': [
-                {'file_id': 'file', 'kb_id': 'kb', 'document_id': 'doc'}]})
+            return httpx.Response(200, json={'code': 0, 'data': state.get('convert_receipt', [
+                {'file_id': 'file', 'kb_id': 'kb', 'document_id': 'doc'}])})
         if path == '/api/v1/datasets/kb/documents':
             assert request.url.params['id'] == 'doc'
             return httpx.Response(200, json={'code': 0, 'data': {
@@ -161,3 +161,19 @@ def test_worker_maps_with_saved_folder_and_records_readback(store, mapping_api):
     assert all(path != '/api/v1/file/parent_folder' for _, path in events)
     assert sum(method == 'POST' for method, _ in events) == 1
     assert state['file_queries'] and all(query.get('keywords') == 'sample.pdf' for query in state['file_queries'])
+
+
+@pytest.mark.parametrize('receipt', [
+    [{'file_id': 'file', 'document_id': 'doc'}],
+    [{'file_id': 'file', 'kb_id': 'another-kb', 'document_id': 'doc'}],
+    [{'file_id': 'file', 'kb_id': 'kb', 'document_id': '../doc'}],
+    [{'file_id': 'file', 'kb_id': 'kb', 'document_id': 'doc'},
+     {'file_id': 'file', 'kb_id': 'kb', 'document_id': 'other'}],
+])
+def test_convert_receipt_must_identify_unique_documents_in_requested_libraries(mapping_api, receipt):
+    remote, state, events = mapping_api
+    state['convert_receipt'] = receipt
+    with pytest.raises(AppError) as failure:
+        remote.convert('file', ['kb'], 'folder')
+    assert failure.value.code in {'REMOTE_RESPONSE_INVALID', 'INVALID_REMOTE_ID'}
+    assert sum(method == 'POST' for method, _ in events) == 1

@@ -3,7 +3,7 @@ import threading
 from contextlib import contextmanager
 from functools import lru_cache
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -43,10 +43,28 @@ def init_db(settings=None):
     engine = engine_for(settings.database_url)
     # A fresh MVP database is initialized once; upgrades require an explicit migration.
     Base.metadata.create_all(engine)
+    _ensure_parse_retry_column(engine)
     with session_factory(settings)() as db:
         if db.get(Operator, 1) is None:
             db.add(Operator(id=1, username=settings.operator_username, password_hash=password_hash(settings.operator_password)))
             db.commit()
+
+
+def _ensure_parse_retry_column(engine):
+    """Apply the additive policy column while API and worker may start together."""
+    inspector = inspect(engine)
+    if 'parse_policies' not in inspector.get_table_names():
+        return
+    if 'parse_retry_limit' in {item['name'] for item in inspector.get_columns('parse_policies')}:
+        return
+    with engine.begin() as connection:
+        if connection.dialect.name == 'postgresql':
+            statement = ('ALTER TABLE parse_policies ADD COLUMN IF NOT EXISTS '
+                         'parse_retry_limit INTEGER NOT NULL DEFAULT 0')
+        else:
+            statement = ('ALTER TABLE parse_policies ADD COLUMN '
+                         'parse_retry_limit INTEGER NOT NULL DEFAULT 0')
+        connection.execute(text(statement))
 
 
 _locks = {}

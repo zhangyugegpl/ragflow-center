@@ -38,7 +38,7 @@ def _diagnostic_value(error, method):
 
 def _failure(error=None, stage='query', redactions=(), include_message=False):
     if error is None:
-        return AppError('SOURCE_QUERY_FAILED', '高斯 JDBC 只读查询失败，请检查后端诊断日志', 502)
+        return AppError('SOURCE_QUERY_FAILED', '高斯 JDBC 只读查询失败，请检查后端诊断日志', 502, retryable=False)
     pending, seen, details = [error], {}, []
     while pending and len(details) < 8:
         current = pending.pop(0)
@@ -72,7 +72,11 @@ def _failure(error=None, stage='query', redactions=(), include_message=False):
             pending.append(cause)
     _LOGGER.warning('Gauss JDBC failure: stage=%s details=%s', stage, json.dumps(details, ensure_ascii=False))
     state = next((entry['sqlstate'] for entry in details if 'sqlstate' in entry), 'unknown')
-    return AppError('SOURCE_QUERY_FAILED', f'高斯 JDBC 失败：{stage}（SQLSTATE {state}），详情见后端日志', 502)
+    states = [entry['sqlstate'] for entry in details if 'sqlstate' in entry]
+    retryable = (not any(value.startswith(('28', '42')) for value in states)
+                 and any(value.startswith(('08', '40')) or value == '57014' for value in states))
+    return AppError('SOURCE_QUERY_FAILED', f'高斯 JDBC 失败：{stage}（SQLSTATE {state}），详情见后端日志', 502,
+                    retryable=retryable)
 
 
 def _compile(sql, parameters=None):

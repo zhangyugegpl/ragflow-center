@@ -1,0 +1,81 @@
+name: ${COMPOSE_PROJECT_NAME:-ragflow-center-linux}
+
+x-app: &app
+  image: ${RAGFLOW_BACKEND_IMAGE:?Run install.sh first}
+  platform: linux/arm64
+  pull_policy: never
+  env_file:
+    - ${RAGFLOW_DATA_ROOT:?Run install.sh first}/config/.env
+  environment:
+    OPS_DATABASE_URL: postgresql+psycopg://ops:${OPS_DB_PASSWORD:?Run install.sh or manage.sh first}@postgres:5432/ops
+    OPS_DATA_DIR: /data
+    OPS_CA_DIR: /certificates
+    OPS_MASTER_KEY_FILE: /run/secrets/master_key
+  secrets:
+    - master_key
+  volumes:
+    - ${RAGFLOW_DATA_ROOT:?Run install.sh first}/files:/data
+    - ${RAGFLOW_DATA_ROOT:?Run install.sh first}/config/certificates:/certificates:ro
+    - ${RAGFLOW_DATA_ROOT:?Run install.sh first}/config/drivers:/drivers:ro
+  depends_on:
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: ${RAGFLOW_POSTGRES_IMAGE:?Run install.sh first}
+    platform: linux/arm64
+    pull_policy: never
+    environment:
+      POSTGRES_USER: ops
+      POSTGRES_DB: ops
+      POSTGRES_PASSWORD: ${OPS_DB_PASSWORD:?Run install.sh or manage.sh first}
+    volumes:
+      - ${RAGFLOW_DATA_ROOT:?Run install.sh first}/database:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U ops -d ops]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    ports:
+      - ${RAGFLOW_API_BIND:-127.0.0.1}:${RAGFLOW_API_PORT:-18000}:8000
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    image: ${RAGFLOW_FRONTEND_IMAGE:?Run install.sh first}
+    platform: linux/arm64
+    pull_policy: never
+    ports:
+      - ${RAGFLOW_FRONTEND_BIND:-127.0.0.1}:${RAGFLOW_FRONTEND_PORT:-15173}:80
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1/index.html]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    profiles: [worker]
+    command: [python, -m, app.worker]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+secrets:
+  master_key:
+    file: ${RAGFLOW_DATA_ROOT:?Run install.sh first}/config/secrets/master.key

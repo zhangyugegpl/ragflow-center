@@ -120,6 +120,11 @@ def test_v024_round_does_not_count_33_running_documents_outside_selected_library
             library = request.url.path.split('/')[-2]
             read_libraries.append(library)
             rows = documents[library]
+            status_filter = {None: None, 'UNSTART': {'0', 'UNSTART'}, 'RUNNING': {'1'},
+                             'CANCEL': {'2'}, 'DONE': {'3'}, 'FAIL': {'4'}, '5': {'5'}} \
+                .get(request.url.params.get('run'))
+            if status_filter is not None:
+                rows = [item for item in rows if str(item['run']) in status_filter]
             identifier = request.url.params.get('id')
             if identifier:
                 rows = [item for item in rows if item['id'] == identifier]

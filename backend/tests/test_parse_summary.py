@@ -5,10 +5,9 @@ from test_worker import Remote, doc, store
 
 
 @pytest.mark.parametrize(('reason', 'documents', 'threshold', 'expected_load'), [
-    ('UPSTREAM_PENDING', [], 20, None),
     ('NO_CANDIDATES', [], 20, 0),
     ('THRESHOLD_REACHED', [doc('busy', status='RUNNING')], 1, 1),
-    ('UNKNOWN_REMOTE_STATE', [doc('unknown', status='UNKNOWN')], 20, None),
+    ('NO_CANDIDATES', [doc('unknown', status='UNKNOWN')], 20, 0),
 ])
 def test_skipped_round_reason_and_load_are_persisted_in_new_session(store, reason, documents, threshold, expected_load):
     from app.executor import perform_round
@@ -19,12 +18,6 @@ def test_skipped_round_reason_and_load_are_persisted_in_new_session(store, reaso
         run = Run(kind='PARSE_ROUND', instance_id='rf', config_snapshot={
             'dataset_ids': ['a'], 'running_threshold': threshold}, result={'keep': 'existing'})
         db.add(run)
-        if reason == 'UPSTREAM_PENDING':
-            owner = Run(kind='WORKFLOW', instance_id='rf', status='FAILED')
-            db.add(owner)
-            db.flush()
-            db.add(Operation(run_id=owner.id, dataset_id='a', step='map', status='FAILED', sent_at=now(),
-                             result={'write_uncertain': True}))
         db.commit()
         identifier = run.id
 

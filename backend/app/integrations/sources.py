@@ -18,7 +18,7 @@ from sqlglot import exp
 from sqlglot.tokens import TokenType
 
 from ..core import AppError
-from ..settings import get_settings
+from ..settings import get_settings, get_sql_max_length, sql_length_scope
 from .common import ca_path, tls_context, transport_config
 
 
@@ -33,8 +33,11 @@ def _dialect(kind):
 
 
 def _parameter_tokens(sql, dialect):
-    if not isinstance(sql, str) or not sql.strip() or len(sql) > 100000:
+    if not isinstance(sql, str) or not sql.strip():
         raise AppError('INVALID_SQL', '请输入有限长度的单条只读 SQL')
+    maximum = get_sql_max_length()
+    if len(sql) > maximum:
+        raise AppError('INVALID_SQL', f'SQL 长度不能超过 {maximum} 个字符')
     try:
         tokens = sqlglot.Dialect.get_or_raise(dialect).tokenize(sql)
     except sqlglot.errors.SqlglotError:
@@ -200,6 +203,16 @@ def _source_root_cert(config, settings):
         yield str(bundle)
 
 
+def _retryable_source_error(error, kind):
+    state = getattr(error, 'sqlstate', None) or getattr(error, 'pgcode', None)
+    state = state if isinstance(state, str) and re.fullmatch('[A-Z0-9]{5}', state) else ''
+    code = error.args[0] if kind == 'mysql' and error.args and type(error.args[0]) is int else None
+    if state.startswith(('28', '42')) or code in {1044, 1045, 1064, 1146, 2026, 2059, 2061}:
+        return False
+    return (state.startswith(('08', '40')) or state == '57014'
+            or code in {1205, 1213, 2002, 2003, 2006, 2013, 2055, 3024})
+
+
 @contextmanager
 def source_session(connection):
     kind = connection.get('type')
@@ -258,9 +271,10 @@ def source_session(connection):
     except AppError:
         raise
     except (ImportError, OSError):
-        raise AppError('SOURCE_DRIVER_UNAVAILABLE', '源数据库驱动或 TLS 组件不可用', 503) from None
-    except Exception:
-        raise AppError('SOURCE_QUERY_FAILED', '源数据库只读查询失败，请核对 SQL、账号权限、驱动、超时和 TLS', 502) from None
+        raise AppError('SOURCE_DRIVER_UNAVAILABLE', '源数据库驱动或 TLS 组件不可用', 503, retryable=False) from None
+    except Exception as error:
+        raise AppError('SOURCE_QUERY_FAILED', '源数据库只读查询失败，请核对 SQL、账号权限、驱动、超时和 TLS', 502,
+                       retryable=_retryable_source_error(error, kind)) from None
     finally:
         error_pending = sys.exc_info()[0] is not None
         try:
@@ -335,9 +349,10 @@ def metadata_values(row, mapping, timezone_name='Asia/Shanghai'):
 def source_preview(connection, sql, parameters, mapping, purpose, limit=100, time_parameter=None, timezone_name='Asia/Shanghai'):
     if type(limit) is not int or not 1 <= limit <= 100 or purpose not in {'download', 'metadata'}:
         raise AppError('INVALID_INPUT', '预览目的和行数非法')
-    prepared, bound = prepare_sql(sql, parameters, connection['type'])
     source = {'sql': sql, 'parameters': parameters, 'mapping': mapping, 'time_parameter': time_parameter, 'timezone': timezone_name}
-    validate_time_parameter(source, connection['type'])
+    with sql_length_scope(connection.get('_settings')):
+        prepared, bound = prepare_sql(sql, parameters, connection['type'])
+        validate_time_parameter(source, connection['type'])
     with source_session(connection) as cursor:
         timestamp_columns = {}
         if time_parameter is not None:
@@ -410,8 +425,9 @@ def _column(value, kind):
 
 def iter_source_rows(connection, source, cursor=None, start_at_override=None, window=None, upper_bound=None):
     kind = connection['type']
-    validate_time_parameter(source, kind)
-    prepared, bound = prepare_sql(source.get('sql'), source.get('parameters', {}), kind)
+    with sql_length_scope(connection.get('_settings')):
+        validate_time_parameter(source, kind)
+        prepared, bound = prepare_sql(source.get('sql'), source.get('parameters', {}), kind)
     mapping = source.get('mapping', {})
     for field in ('file_name', 'file_url'):
         if not mapping.get(field):
@@ -438,7 +454,7 @@ def iter_source_rows(connection, source, cursor=None, start_at_override=None, wi
         raise AppError('INVALID_SOURCE_START', '增量初始时间必须为 ISO 8601') from None
     if stamp and not isinstance(start, datetime):
         raise AppError('INVALID_SOURCE_START', '增量需要明确初始时间')
-    cursor = None if window is None and start_at_override is not None else cursor
+    cursor = None if window is None and start_at_override is not None and upper_bound is None else cursor
     lower_stamp = _decode_cursor(cursor['updated_at']) if cursor and stamp else start
     lower_key = _decode_cursor(cursor['business_key']) if cursor else None
     started = time.monotonic()
@@ -472,13 +488,28 @@ def iter_source_rows(connection, source, cursor=None, start_at_override=None, wi
             raise AppError('DUPLICATE_SOURCE_KEY', '源 SQL 返回重复业务主键，游标未推进')
         if window is not None and stamp:
             upper_bound = {'updated_at': _encode_cursor(parse_source_time(window['end_at'], str(zone))), 'business_key': None}
-        elif not stamp and upper_bound is not None:
+        elif upper_bound is not None:
             if not isinstance(upper_bound, dict) or 'business_key' not in upper_bound:
                 raise AppError('INVALID_SOURCE_CURSOR', '本轮源查询上界非法')
             upper_key = _decode_cursor(upper_bound['business_key'])
             if upper_key is None or type(upper_key) is bool:
                 raise AppError('INVALID_SOURCE_CURSOR', '本轮源查询上界非法')
             _encode_cursor(upper_key)
+            if stamp:
+                upper_stamp = _decode_cursor(upper_bound.get('updated_at'))
+                if not isinstance(upper_stamp, (datetime, date)) or not isinstance(lower_stamp, (datetime, date)):
+                    raise AppError('INVALID_SOURCE_CURSOR', '本轮源查询时间上界非法')
+                try:
+                    zone = ZoneInfo(source.get('timezone', 'Asia/Shanghai'))
+                except (KeyError, ValueError):
+                    raise AppError('INVALID_SOURCE_TIMEZONE', '源配置时区非法') from None
+                if isinstance(upper_stamp, datetime):
+                    if upper_stamp.tzinfo is None and isinstance(lower_stamp, datetime) and lower_stamp.tzinfo is not None:
+                        lower_stamp = lower_stamp.astimezone(zone).replace(tzinfo=None)
+                    elif upper_stamp.tzinfo is not None and isinstance(lower_stamp, datetime) and lower_stamp.tzinfo is None:
+                        lower_stamp = lower_stamp.replace(tzinfo=zone)
+                elif isinstance(lower_stamp, datetime):
+                    lower_stamp = lower_stamp.astimezone(zone).date() if lower_stamp.tzinfo else lower_stamp.date()
         else:
             descending = f'{stamp} DESC, {key} DESC' if stamp else f'{key} DESC'
             db.execute(f'SELECT {selected} {from_sql} ORDER BY {descending} LIMIT 1', bound)
@@ -561,7 +592,8 @@ def iter_source_rows(connection, source, cursor=None, start_at_override=None, wi
 
 
 def iter_metadata_rows(connection, sql, parameters):
-    prepared, bound = prepare_sql(sql, parameters, connection['type'])
+    with sql_length_scope(connection.get('_settings')):
+        prepared, bound = prepare_sql(sql, parameters, connection['type'])
     started = time.monotonic()
     timeout = (connection.get('_settings') or get_settings()).sql_timeout_seconds
     with source_session(connection) as session_cursor:

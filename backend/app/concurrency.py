@@ -64,6 +64,7 @@ def parallel_items(db, run, settings, identifiers, action, remote_required=True)
             if scope is not None:
                 child.info['retry_scope'] = deepcopy(scope)
             child.info['parallel_child'] = True
+            child.info['control_run_id'] = run_id
             owner = child.get(Run, run_id)
             check_guard(child)
             remote = None

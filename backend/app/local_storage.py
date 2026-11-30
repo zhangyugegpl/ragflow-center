@@ -97,8 +97,9 @@ def ensure_download_folder(db, run, settings):
 
 
 def download_relative(db, run, file, settings):
+    from .integrations.downloads import stable_upload_name
     folder = ensure_download_folder(db, run, settings)
-    name = safe_relative_path(file.upload_name)
+    name = safe_relative_path(stable_upload_name(file.original_name, file.id))
     if '/' in name:
         raise AppError('INVALID_PATH', '下载文件名不能包含目录路径')
     relative = folder['path'] + '/' + name
@@ -173,6 +174,7 @@ def local_folders(db, settings, instance_id=None, *, include_incomplete=False):
         only_reused = ops and all((op.result or {}).get('skipped') or (op.result or {}).get('superseded_by')
                                  or (op.result or {}).get('reason') == 'BODY_ALREADY_SAVED' for op in ops)
         if (run.kind != 'WORKFLOW' or not (run.result or {}).get('download_folder') or only_reused
+                or (run.result or {}).get('download_folder_deleted_at')
                 or instance_id and run.instance_id != instance_id):
             continue
         try:

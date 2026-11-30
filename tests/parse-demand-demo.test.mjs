@@ -133,17 +133,16 @@ test('each knowledge base has its own load threshold and active starts merge int
   assert.equal((await api('/runs', { query: { kind: 'PARSE_ROUND' } })).items.length, 2);
 });
 
-test('unknown remote states block the affected session with a concrete error and no next check', async () => {
+test('unknown remote documents do not block unstarted documents or mark the session uncertain', async () => {
   const api = await signedIn();
   const policyPath = '/connections/conn_ragflow_a/parse-policy';
   await api(policyPath, { method: 'PUT', body: config({ dataset_ids: ['kb_policy'] }) });
   const accepted = await api(`${policyPath}/run`, write({}));
   await finish(api, accepted.run_id);
   const policy = await api(policyPath);
-  assert.equal(policy.sessions[0].status, 'BLOCKED');
-  assert.equal(policy.sessions[0].error.code, 'UNKNOWN_REMOTE_STATE');
-  assert.match(policy.sessions[0].error.message, /未知状态/);
-  assert.equal(policy.next_due_at, null);
+  assert.equal(policy.sessions[0].status, 'ACTIVE');
+  assert.equal(policy.sessions[0].error, null);
+  assert.ok(policy.next_due_at);
 });
 
 test('editing the template preserves the active session knowledge base and batching parameters', async t => {
@@ -165,7 +164,7 @@ test('editing the template preserves the active session knowledge base and batch
   assert.equal(Date.parse((await api(path)).sessions[0].next_due_at), clock + 30 * 60000);
 });
 
-test('an unready remainder blocks the session instead of reporting a completed empty library', async t => {
+test('previously unready documents become parse candidates without a blocked session', async t => {
   const api = await signedIn();
   let clock = Date.now(); t.mock.method(Date, 'now', () => clock);
   await api(path, { method: 'PUT', body: config({ round_limit: 60 }) });
@@ -173,8 +172,8 @@ test('an unready remainder blocks the session instead of reporting a completed e
   await finish(api, first.run_id);
   let policy;
   for (let i = 0; i < 8; i++) { clock += 30 * 60000; policy = await api(path); }
-  assert.equal(policy.sessions[0].status, 'BLOCKED');
-  assert.equal(policy.sessions[0].error.code, 'LOCAL_NOT_READY');
+  assert.equal(policy.sessions[0].status, 'COMPLETED');
+  assert.equal(policy.sessions[0].error, null);
   assert.equal(policy.next_due_at, null);
 });
 

@@ -107,7 +107,6 @@ onUnmounted(() => { window.removeEventListener('ops-session-expired', expired); 
       <section class="login-intro">
         <div class="brand"><span class="brand-mark"><el-icon><Grid /></el-icon></span><span>RAGFlow <small>知识库运营中心</small></span></div>
         <div class="login-copy"><h1>让知识入库，<br />有序发生。</h1><p>从数据源到知识库，将重复操作收敛为<br />可配置、可追踪的运营流程。</p><div class="login-line"><span>下载</span><i></i><span>上传</span><i></i><span>映射</span><i></i><span>解析</span></div></div>
-        <span class="login-foot">RAGFlow v0.24.0 · 单账号运营</span>
       </section>
       <section class="login-form-wrap"><form class="login-form" @submit.prevent="signIn"><span class="muted">欢迎回来</span><h2>登录运营中心</h2><p class="muted">使用部署时配置的运营账号继续。</p><el-alert v-if="isDemo" title="当前为前端演示，不会连接真实服务。" type="info" :closable="false" /><el-alert v-if="error" :title="error" type="error" :closable="false" role="alert" />
         <label for="username">运营账号</label><el-input id="username" v-model.trim="login.username" autocomplete="username" placeholder="请输入账号" />

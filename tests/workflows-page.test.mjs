@@ -10,7 +10,7 @@ function editor(t, request = async () => ({ items: [], total: 0, has_more: false
   const bindings = { ...workflow, computed, nextTick, ref, watch, onBeforeUnmount() {}, defineProps: () => props, defineEmits: () => (...args) => events.push(args), allPages: async (path, query) => { const result = []; for (let page = 1; ; page++) { const options = { query: { ...query, page, page_size: 100 } }; requests.push({ path, options }); const value = await request(path, options); result.push(...value.items); if (!value.has_more) return result; } }, api: async (path, options) => { requests.push({ path, options }); return request(path, options); }, ElMessage: { success() {}, warning() {} }, ElMessageBox: { confirm: async (...args) => { confirmations.push(args); return confirm(...args); } }, notifyError: error => errors.push(error) };
   const scope = effectScope();
   t.after(() => scope.stop());
-  const ui = scope.run(() => Function(...Object.keys(bindings), `${source}\nreturn { blankWorkflow, form, editing, parametersText, payload, previewSQL, preview, previewBusy, rows, page, pickerKind, pickerOpen, pickerSelected, pickerRows, pickerPage, pickerSize, pickerSearch, localFolders, localFolderId, loadLocalFolders, changeLocalFolder, loadPicker, selectAllPicker, applyPicker, runWorkflow, runValues, openRun, startRun, ...(typeof removeWorkflow === 'function' ? { removeWorkflow } : {}), ...(typeof changeIncrementalMode === 'function' ? { changeIncrementalMode } : {}) }`)(...Object.values(bindings)));
+  const ui = scope.run(() => Function(...Object.keys(bindings), `${source}\nreturn { blankWorkflow, openEditor, saveWorkflow, form, editing, parametersText, payload, previewSQL, preview, previewBusy, rows, page, pickerKind, pickerOpen, pickerSelected, pickerSelecting, pickerRows, pickerPage, pickerSize, pickerSearch, localFolders, localFolderId, loadLocalFolders, changeLocalFolder, loadPicker, selectAllPicker, applyPicker, openPicker, selectPicker, clearPickerSelection, runWorkflow, runValues, openRun, startRun, ...(typeof removeDataset === 'function' ? { removeDataset } : {}), ...(typeof removeWorkflow === 'function' ? { removeWorkflow } : {}), ...(typeof changeIncrementalMode === 'function' ? { changeIncrementalMode } : {}) }`)(...Object.values(bindings)));
   return { ...ui, requests, errors, confirmations, events, props };
 }
 
@@ -23,6 +23,50 @@ test('new SQL editors default to an explicit automatic time parameter without in
   assert.equal(value.source.start_at, undefined);
   assert.equal(value.source.parameters.last_run_time, '2026-01-01 00:00:00.123456789+08:00');
   assert.equal(value.source.parameters.tenant, 42);
+});
+
+test('new workflows save two retries while legacy editors keep zero until explicitly changed', async t => {
+  const saved = { id: 'legacy', name: 'legacy', instance_id: 'instance', steps: ['upload'],
+    source: { type: 'local_files', file_ids: [] }, folder: { mode: 'existing', folder_id: 'folder' } };
+  const ui = editor(t, async () => saved);
+  assert.equal(ui.blankWorkflow().stage_retry_limit, 2);
+  assert.equal(ui.payload().stage_retry_limit, 2);
+  await ui.openEditor({ id: 'legacy' });
+  assert.equal(ui.form.value.stage_retry_limit, 0);
+  ui.form.value.stage_retry_limit = 5;
+  assert.equal(ui.payload().stage_retry_limit, 5);
+});
+
+test('upload filename identifiers default off and persist for both target folder modes', t => {
+  const ui = editor(t);
+  assert.equal(ui.form.value.folder.filename_unique, false);
+  ui.form.value.folder.folder_id = 'target-folder';
+  assert.deepEqual(ui.payload().folder, { mode: 'existing', folder_id: 'target-folder', filename_unique: false });
+  ui.form.value.folder.filename_unique = true;
+  assert.equal(ui.payload().folder.filename_unique, true);
+  Object.assign(ui.form.value.folder, { mode: 'create', name: '新批次' });
+  assert.deepEqual(ui.payload().folder, { mode: 'create', name: '新批次', filename_unique: true });
+  ui.form.value.folder.filename_unique = false;
+  assert.equal(ui.payload().folder.filename_unique, false);
+  ui.form.value.steps = ['download'];
+  assert.equal(ui.payload().folder, undefined);
+});
+
+test('editing workflows defaults a missing filename setting off and saves an explicit boolean', async t => {
+  const saved = { id: 'old-workflow', name: '旧上传任务', instance_id: 'instance', steps: ['upload'],
+    source: { type: 'local_files', file_ids: [] }, folder: { mode: 'existing', folder_id: 'target-folder' } };
+  const ui = editor(t, async path => path === '/workflows/old-workflow' ? saved : { items: [], total: 0, has_more: false });
+  ui.props.instanceId = 'instance';
+  await ui.openEditor({ id: saved.id });
+  assert.equal(ui.form.value.folder.filename_unique, false);
+  ui.form.value.folder.filename_unique = true;
+  await ui.saveWorkflow();
+  const request = ui.requests.find(item => item.options?.method === 'PATCH');
+  assert.equal(request.options.body.folder.filename_unique, true);
+  saved.folder.filename_unique = true;
+  await ui.openEditor({ id: saved.id });
+  assert.equal(ui.form.value.folder.filename_unique, true);
+  assert.deepEqual(ui.errors, []);
 });
 
 test('automatic SQL previews carry the time parameter and source timezone without changing the initial value', async t => {
@@ -197,4 +241,162 @@ test('changing the local folder page invalidates all-select before the new folde
   await changing;
   assert.equal(ui.localFolderId.value, 'new');
   assert.deepEqual(ui.pickerSelected.value, []);
+});
+
+test('dataset selection waits for the version warning and cancellation preserves the saved range', async t => {
+  let finish;
+  const ui = editor(t, undefined, () => new Promise((resolve, reject) => { finish = { resolve, reject }; }));
+  ui.form.value.dataset_ids = ['old'];
+  ui.openPicker('datasets');
+  const pending = ui.selectPicker('new', true);
+  assert.equal(ui.confirmations.length, 1);
+  assert.match(ui.confirmations[0][0], /v0\.27\.2/);
+  assert.match(ui.confirmations[0][0], /仍选中/);
+  assert.deepEqual(ui.pickerSelected.value, ['old']);
+  finish.reject('cancel');
+  await pending;
+  assert.deepEqual(ui.pickerSelected.value, ['old']);
+  assert.deepEqual(ui.form.value.dataset_ids, ['old']);
+  assert.deepEqual(ui.errors, []);
+  assert.equal(ui.requests.some(item => item.options?.method), false);
+});
+
+test('the dataset warning is acknowledged once per picker session and selections remain drafts until applied', async t => {
+  const ui = editor(t);
+  ui.openPicker('datasets');
+  await ui.selectPicker('a', true);
+  await ui.selectPicker('b', true);
+  await ui.selectPicker('a', false);
+  assert.equal(ui.confirmations.length, 1);
+  assert.deepEqual(ui.form.value.dataset_ids, []);
+  await ui.applyPicker();
+  assert.deepEqual(ui.form.value.dataset_ids, ['b']);
+  ui.openPicker('datasets');
+  await ui.selectPicker('c', true);
+  assert.equal(ui.confirmations.length, 2);
+});
+
+test('clear and selected-tag removal cannot bypass the dataset warning', async t => {
+  const ui = editor(t, undefined, async () => { throw 'close'; });
+  ui.form.value.dataset_ids = ['a'];
+  ui.openPicker('datasets');
+  await ui.clearPickerSelection();
+  assert.deepEqual(ui.pickerSelected.value, ['a']);
+  assert.equal(ui.confirmations.length, 1);
+  ui.pickerOpen.value = false;
+  await ui.removeDataset?.('a');
+  assert.deepEqual(ui.form.value.dataset_ids, ['a']);
+  assert.equal(ui.confirmations.length, 2);
+  assert.deepEqual(ui.errors, []);
+});
+
+test('select-all asks before fetching every dataset and a declined warning leaves the selection unchanged', async t => {
+  const ui = editor(t, undefined, async () => { throw 'cancel'; });
+  ui.form.value.dataset_ids = ['a'];
+  ui.openPicker('datasets');
+  const before = ui.requests.length;
+  await ui.selectAllPicker();
+  assert.equal(ui.confirmations.length, 1);
+  assert.equal(ui.requests.length, before);
+  assert.deepEqual(ui.pickerSelected.value, ['a']);
+});
+
+test('a warning accepted after the picker was reopened cannot change the new session', async t => {
+  let finish;
+  const ui = editor(t, undefined, () => new Promise(resolve => { finish = resolve; }));
+  ui.openPicker('datasets');
+  const pending = ui.selectPicker('old-response', true);
+  assert.equal(ui.confirmations.length, 1);
+  ui.pickerOpen.value = false;
+  ui.form.value.dataset_ids = ['current'];
+  ui.openPicker('datasets');
+  finish('confirm');
+  await pending;
+  assert.deepEqual(ui.pickerSelected.value, ['current']);
+  assert.deepEqual(ui.form.value.dataset_ids, ['current']);
+});
+
+test('a newer selection or changed search invalidates a pending dataset warning', async t => {
+  for (const invalidate of [ui => ui.selectPicker('b', true), ui => { ui.pickerSearch.value = 'changed'; }]) {
+    let finish;
+    const ui = editor(t, undefined, () => new Promise(resolve => { finish = resolve; }));
+    ui.openPicker('datasets');
+    const pending = ui.selectPicker('a', true);
+    assert.equal(ui.confirmations.length, 1);
+    invalidate(ui);
+    finish('confirm');
+    await pending;
+    assert.deepEqual(ui.pickerSelected.value, []);
+    assert.deepEqual(ui.form.value.dataset_ids, []);
+  }
+});
+
+test('applying a changed dataset range still warns when selection changed without a checkbox event', async t => {
+  const ui = editor(t, undefined, async () => { throw 'cancel'; });
+  ui.form.value.dataset_ids = ['a'];
+  ui.openPicker('datasets');
+  ui.pickerSelected.value = [];
+  await ui.applyPicker();
+  assert.equal(ui.confirmations.length, 1);
+  assert.deepEqual(ui.form.value.dataset_ids, ['a']);
+  assert.equal(ui.pickerOpen.value, true);
+});
+
+test('metadata and parsing scopes do not show an unrelated file-remapping warning', async t => {
+  for (const steps of [['metadata'], ['parse_ready']]) {
+    const ui = editor(t);
+    ui.form.value.steps = steps;
+    ui.openPicker('datasets');
+    await ui.selectPicker('target', true);
+    await ui.applyPicker();
+    assert.deepEqual(ui.form.value.dataset_ids, ['target']);
+    assert.equal(ui.confirmations.length, 0);
+  }
+});
+
+test('closing during select-all and reopening does not leave the new picker disabled or restore stale rows', async t => {
+  let finish;
+  const ui = editor(t, async (_path, { query = {} } = {}) => {
+    if (query.page_size === 100) return new Promise(resolve => { finish = resolve; });
+    return { items: [], total: 0, has_more: false };
+  });
+  ui.openPicker('datasets');
+  const selecting = ui.selectAllPicker();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof finish, 'function');
+  assert.equal(ui.pickerSelecting.value, true);
+  ui.pickerOpen.value = false;
+  ui.openPicker('datasets');
+  assert.equal(ui.pickerSelecting.value, false);
+  finish({ items: [{ id: 'stale-target' }], has_more: false });
+  await selecting;
+  assert.deepEqual(ui.pickerSelected.value, []);
+});
+
+test('editing search during select-all releases loading and rejects results for the old filter', async t => {
+  let finish;
+  const ui = editor(t, async (_path, { query = {} } = {}) => {
+    if (query.page_size === 100) return new Promise(resolve => { finish = resolve; });
+    return { items: [], total: 0, has_more: false };
+  });
+  ui.openPicker('datasets');
+  const selecting = ui.selectAllPicker();
+  await new Promise(resolve => setImmediate(resolve));
+  ui.pickerSearch.value = 'new filter';
+  assert.equal(ui.pickerSelecting.value, false);
+  finish({ items: [{ id: 'old-filter-target' }], has_more: false });
+  await selecting;
+  assert.deepEqual(ui.pickerSelected.value, []);
+});
+
+test('declining a checkbox change restores its native checked state as well as the selection model', async t => {
+  for (const previous of [false, true]) {
+    const ui = editor(t, undefined, async () => { throw 'cancel'; });
+    ui.form.value.dataset_ids = previous ? ['a'] : [];
+    ui.openPicker('datasets');
+    const target = { type: 'checkbox', checked: !previous };
+    await ui.selectPicker('a', !previous, { target });
+    assert.equal(target.checked, previous);
+    assert.deepEqual(ui.pickerSelected.value, previous ? ['a'] : []);
+  }
 });

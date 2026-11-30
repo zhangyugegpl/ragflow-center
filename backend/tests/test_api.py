@@ -348,13 +348,16 @@ def test_parse_policy_defaults_frozen_round_and_dataset_scope(client):
     instance = connection(client)
     response = client.get(PREFIX + f'/connections/{instance}/parse-policy')
     assert response.json()['configured'] is False and response.json()['round_limit'] == 60
-    body = {'dataset_ids': ['kb_a'], 'enabled': False, 'interval_minutes': 30, 'running_threshold': 20, 'round_limit': 60}
+    assert response.json()['parse_retry_limit'] == 2
+    body = {'dataset_ids': ['kb_a'], 'enabled': False, 'interval_minutes': 30, 'running_threshold': 20,
+            'round_limit': 60, 'parse_retry_limit': 2}
     assert client.put(PREFIX + f'/connections/{instance}/parse-policy', json=dict(body, dataset_ids=['other-instance-kb'])).status_code == 404
     assert client.put(PREFIX + f'/connections/{instance}/parse-policy', json=body).status_code == 200
     result = client.post(PREFIX + f'/connections/{instance}/parse-policy/run', headers={'Idempotency-Key': 'round'})
     assert result.status_code == 202
     with client.app.state.session_factory() as db:
         assert db.get(Run, result.json()['run_id']).config_snapshot['running_threshold'] == 20
+        assert db.get(Run, result.json()['run_id']).config_snapshot['parse_retry_limit'] == 2
 
 
 def test_partial_mapping_does_not_hide_unknown_file_result(client):

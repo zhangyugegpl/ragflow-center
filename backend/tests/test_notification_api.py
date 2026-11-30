@@ -69,7 +69,7 @@ def test_channel_credentials_are_encrypted_hidden_and_identity_unique(client):
 @pytest.mark.parametrize('changes', [
     {'type': 'email'}, {'enabled': 'true'}, {'name': ' '},
     {'config': {'webhook_url': WEBHOOK}}, {'config': {'timeout_seconds': 0}},
-    {'config': {'verify_tls': 'false'}}, {'secrets': {'webhook_url': 'https://evil.test?key=x'}},
+    {'config': {'verify_tls': 'false'}},
     {'config': {'verify_tls': False, 'ca_bundle_name': '../secret.pem'}},
     {'secrets': {'webhook_url': WEBHOOK + '&key=another'}}, {'secrets': {'webhook_url': WEBHOOK, 'password': 'x'}},
 ])
@@ -78,6 +78,17 @@ def test_channel_write_strictly_rejects_unsupported_or_unsafe_input(client, chan
     payload = {'name': 'group', 'type': 'wecom', 'enabled': True, 'config': {}, 'secrets': {'webhook_url': WEBHOOK}}
     payload.update(changes)
     assert client.post(BASE + '/channels', json=payload).status_code == 422
+
+
+def test_channel_accepts_an_internal_proxy_webhook(client):
+    login(client)
+    webhook = 'http://192.0.2.10:8080/custom/webhook?key=proxy-private-key'
+    response = client.post(BASE + '/channels', json={
+        'name': '代理群', 'type': 'wecom', 'enabled': True, 'config': {},
+        'secrets': {'webhook_url': webhook}})
+    assert response.status_code == 201, response.text
+    assert webhook not in response.text
+    assert response.json()['secret_configured'] is True
 
 
 def test_preview_is_read_only_and_test_delivery_is_only_queued(client, monkeypatch):

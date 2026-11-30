@@ -151,6 +151,7 @@ class ParsePolicy(Base):
     interval_minutes: Mapped[int] = mapped_column(default=30)
     running_threshold: Mapped[int] = mapped_column(default=20)
     round_limit: Mapped[int] = mapped_column(default=60)
+    parse_retry_limit: Mapped[int] = mapped_column(default=2)
     next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_run_id: Mapped[str | None] = mapped_column(String(64))
 
